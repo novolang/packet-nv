@@ -34,6 +34,10 @@
 // an attacker takes over a gateway.  The three are the same packet, so
 // `is_gratuitous` reports the shape and says nothing about the intent.
 
+use ip
+use pkterror
+use pktspan
+
 // An ARP packet, as a span over the caller's buffer.
 //
 // The fields after the first eight bytes are at offsets computed from
@@ -79,6 +83,24 @@ pub enum PktArpOp
     // with a different question.
     PktArpOther(code: Int)
 
+// The hardware address length byte, at offset 4.  Every offset past
+// the first eight bytes is computed from it and the protocol length.
+fn hlen_of(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
+    pktspan.u8_at(buf, s, 4)
+
+// The protocol address length byte, at offset 5.
+fn plen_of(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
+    pktspan.u8_at(buf, s, 5)
+
+// The operation a sixteen-bit number names.  RFC 826 defines 1 and 2;
+// every other number is answered as itself, because reverse and
+// inverse ARP are the same packet shape with a different question.
+fn operation_of(n: Int) -> PktArpOp
+    match n
+        1 => PktArpRequest
+        2 => PktArpReply
+        _ => PktArpOther(n)
+
 // Read an ARP packet out of a span.
 //
 // Reads the two length bytes and requires eight plus twice each of
@@ -99,7 +121,16 @@ pub enum PktArpOp
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktArp, PktError>
-    todo("packet-nv.pktarp.parse")
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    if at.len < 8
+        return Err(PktTruncated("arp", 8, at.len))
+    let hlen = hlen_of(buf, at)!
+    let plen = plen_of(buf, at)!
+    let need = 8 + 2 * hlen + 2 * plen
+    if need > at.len
+        return Err(PktTruncated("arp", need, at.len))
+    Ok(PktArp { span: pktspan.span(at.off, need) })
 
 // The hardware type: 1 for Ethernet (RFC 826 and the IANA hardware
 // types registry).
@@ -119,7 +150,7 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktArp, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn hardware_type(buf: Bytes, a: PktArp) -> Result<Int, PktError>
-    todo("packet-nv.pktarp.hardware_type")
+    pktspan.u16_be_at(buf, a.span, 0)
 
 // The protocol type, using the ethertype numbering: 0x0800 for IPv4.
 //
@@ -142,7 +173,7 @@ pub fn hardware_type(buf: Bytes, a: PktArp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn protocol_type(buf: Bytes, a: PktArp) -> Result<Int, PktError>
-    todo("packet-nv.pktarp.protocol_type")
+    pktspan.u16_be_at(buf, a.span, 2)
 
 // The hardware address length in bytes: 6 for Ethernet.
 //
@@ -163,7 +194,7 @@ pub fn protocol_type(buf: Bytes, a: PktArp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn hardware_length(buf: Bytes, a: PktArp) -> Result<Int, PktError>
-    todo("packet-nv.pktarp.hardware_length")
+    hlen_of(buf, a.span)
 
 // The protocol address length in bytes: 4 for IPv4.
 //
@@ -182,7 +213,7 @@ pub fn hardware_length(buf: Bytes, a: PktArp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn protocol_length(buf: Bytes, a: PktArp) -> Result<Int, PktError>
-    todo("packet-nv.pktarp.protocol_length")
+    plen_of(buf, a.span)
 
 // The operation.
 //
@@ -201,7 +232,9 @@ pub fn protocol_length(buf: Bytes, a: PktArp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn operation(buf: Bytes, a: PktArp) -> Result<PktArpOp, PktError>
-    todo("packet-nv.pktarp.operation")
+    match pktspan.u16_be_at(buf, a.span, 6)
+        Ok(n)  => Ok(operation_of(n))
+        Err(x) => Err(x)
 
 // The sixteen-bit number an operation is written as.
 //
@@ -212,7 +245,10 @@ pub fn operation(buf: Bytes, a: PktArp) -> Result<PktArpOp, PktError>
 //     println("${pktarp.operation_code(PktArpReply)}")
 // ```
 pub fn operation_code(o: PktArpOp) -> Int
-    todo("packet-nv.pktarp.operation_code")
+    match o
+        PktArpRequest     => 1
+        PktArpReply       => 2
+        PktArpOther(code) => code
 
 // The operation's name: `"request"`, `"reply"`, or the number.
 //
@@ -223,7 +259,10 @@ pub fn operation_code(o: PktArpOp) -> Int
 //     println(pktarp.operation_name(PktArpOther(8)))
 // ```
 pub fn operation_name(o: PktArpOp) -> Str
-    todo("packet-nv.pktarp.operation_name")
+    match o
+        PktArpRequest     => "request"
+        PktArpReply       => "reply"
+        PktArpOther(code) => "${code}"
 
 // The sender's hardware address, as a span.
 //
@@ -245,7 +284,9 @@ pub fn operation_name(o: PktArpOp) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn sender_hardware_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.sender_hardware_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    Ok(pktspan.span(s.off + 8, hlen))
 
 // The sender's protocol address, as a span.
 //
@@ -264,7 +305,10 @@ pub fn sender_hardware_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn sender_protocol_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.sender_protocol_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    let plen = plen_of(buf, s)!
+    Ok(pktspan.span(s.off + 8 + hlen, plen))
 
 // The target's hardware address, as a span.
 //
@@ -287,7 +331,10 @@ pub fn sender_protocol_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn target_hardware_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.target_hardware_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    let plen = plen_of(buf, s)!
+    Ok(pktspan.span(s.off + 8 + hlen + plen, hlen))
 
 // The target's protocol address, as a span.
 //
@@ -308,7 +355,10 @@ pub fn target_hardware_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn target_protocol_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.target_protocol_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    let plen = plen_of(buf, s)!
+    Ok(pktspan.span(s.off + 8 + 2 * hlen + plen, plen))
 
 // The sender's protocol address, as a span, refusing a packet that is
 // not Ethernet over IPv4.
@@ -338,7 +388,13 @@ pub fn target_protocol_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn sender_ipv4_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.sender_ipv4_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    let plen = plen_of(buf, s)!
+    let pt = pktspan.u16_be_at(buf, s, 2)!
+    if pt != 0x0800 or plen != 4
+        return Err(PktBadArpShape(hlen, plen))
+    Ok(pktspan.span(s.off + 8 + hlen, plen))
 
 // The target's protocol address, as a span, refusing a packet that is
 // not Ethernet over IPv4.
@@ -360,7 +416,13 @@ pub fn sender_ipv4_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn target_ipv4_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktarp.target_ipv4_span")
+    let s = a.span
+    let hlen = hlen_of(buf, s)!
+    let plen = plen_of(buf, s)!
+    let pt = pktspan.u16_be_at(buf, s, 2)!
+    if pt != 0x0800 or plen != 4
+        return Err(PktBadArpShape(hlen, plen))
+    Ok(pktspan.span(s.off + 8 + 2 * hlen + plen, plen))
 
 // The sender's protocol address as an `Ipv4`.
 //
@@ -389,7 +451,9 @@ pub fn target_ipv4_span(buf: Bytes, a: PktArp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn sender_ipv4(buf: Bytes, a: PktArp) -> Ipv4
-    todo("packet-nv.pktarp.sender_ipv4")
+    match sender_ipv4_span(buf, a)
+        Ok(s)  => ip.ipv4_from_bytes(buf, s.off)
+        Err(_) => ip.ipv4_zero()
 
 // The target's protocol address as an `Ipv4`.
 //
@@ -409,7 +473,9 @@ pub fn sender_ipv4(buf: Bytes, a: PktArp) -> Ipv4
 //         Err(e) => println(e.message())
 // ```
 pub fn target_ipv4(buf: Bytes, a: PktArp) -> Ipv4
-    todo("packet-nv.pktarp.target_ipv4")
+    match target_ipv4_span(buf, a)
+        Ok(s)  => ip.ipv4_from_bytes(buf, s.off)
+        Err(_) => ip.ipv4_zero()
 
 // Whether the sender and target protocol addresses are the same.
 //
@@ -435,7 +501,16 @@ pub fn target_ipv4(buf: Bytes, a: PktArp) -> Ipv4
 //         Err(e) => println(e.message())
 // ```
 pub fn is_gratuitous(buf: Bytes, a: PktArp) -> Result<Bool, PktError>
-    todo("packet-nv.pktarp.is_gratuitous")
+    match sender_ipv4_span(buf, a)
+        Ok(s)  =>
+            match target_ipv4_span(buf, a)
+                Ok(t)  =>
+                    let sv = ip.ipv4_from_bytes(buf, s.off)
+                    let tv = ip.ipv4_from_bytes(buf, t.off)
+                    Ok(sv.to_int() == tv.to_int())
+                // cov: skip — both readers apply the same shape check to the same packet
+                Err(x) => Err(x)
+        Err(x) => Err(x)
 
 // Whether the packet is a probe: a request whose sender protocol
 // address is all zeroes.
@@ -461,7 +536,15 @@ pub fn is_gratuitous(buf: Bytes, a: PktArp) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn is_probe(buf: Bytes, a: PktArp) -> Result<Bool, PktError>
-    todo("packet-nv.pktarp.is_probe")
+    match operation(buf, a)
+        Ok(PktArpRequest) =>
+            match sender_ipv4_span(buf, a)
+                Ok(s)  =>
+                    let sv = ip.ipv4_from_bytes(buf, s.off)
+                    Ok(sv.to_int() == 0)
+                Err(x) => Err(x)
+        Ok(_)             => Ok(false)
+        Err(x)            => Err(x)
 
 // Build an Ethernet-over-IPv4 ARP packet: twenty-eight bytes.
 //
@@ -487,4 +570,18 @@ pub fn is_probe(buf: Bytes, a: PktArp) -> Result<Bool, PktError>
 // ```
 pub fn build(op: PktArpOp, sender_hardware: Bytes, sender_ip: Ipv4, target_hardware: Bytes,
              target_ip: Ipv4) -> Result<Bytes, PktError>
-    todo("packet-nv.pktarp.build")
+    if bytes.len(sender_hardware) != 6
+        return Err(PktBadLength("sender_hardware", bytes.len(sender_hardware)))
+    if bytes.len(target_hardware) != 6
+        return Err(PktBadLength("target_hardware", bytes.len(target_hardware)))
+    var out = bytes.zeros(28)
+    bytes.set_u16_be(out, 0, 1)
+    bytes.set_u16_be(out, 2, 0x0800)
+    bytes.set_u8(out, 4, 6)
+    bytes.set_u8(out, 5, 4)
+    bytes.set_u16_be(out, 6, operation_code(op))
+    bytes.copy_into(out, 8, sender_hardware, 0, 6)
+    out = ip.ipv4_to_bytes(var out, 14, sender_ip)
+    bytes.copy_into(out, 18, target_hardware, 0, 6)
+    out = ip.ipv4_to_bytes(var out, 24, target_ip)
+    Ok(out)

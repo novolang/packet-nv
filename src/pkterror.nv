@@ -105,10 +105,28 @@ impl Error for PktError
     // option it measures".  A reader diagnosing a capture needs the
     // numbers, and a reason that printed only "malformed packet" would
     // send them to a hex dump.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("packet-nv.PktError.message")
+        match self
+            PktTruncated(layer, need, have)       =>
+                "${layer}: header needs ${need} bytes and ${have} are present"
+            PktBadLength(field, value)            =>
+                "${field}: length ${value} does not measure this header"
+            PktBadVersion(want, got)              =>
+                "version: ${want} expected and ${got} present"
+            PktBadOption(kind, why)               =>
+                "option ${kind}: ${why}"
+            PktBadArpShape(hlen, plen)            =>
+                "arp: address lengths ${hlen} and ${plen} name no address this package reads"
+            PktExtChainTooLong(count, max)        =>
+                "ipv6: ${count} extension headers, and the walk stops at ${max}"
+            PktSpanOutOfRange(off, len, buf_len)  =>
+                "span ${off} length ${len}: the buffer holds ${buf_len} bytes"
+            PktNoSuchLayer(want, got)             =>
+                "${want}: not present, the packet carries ${got}"
+            PktBadChecksum(want, got)             =>
+                "checksum: ${want} computed and ${got} carried"
+            PktFieldOutOfRange(field, value, max) =>
+                "${field}: value ${value} is above the maximum ${max}"
 
 // Whether this reason means the capture did not keep the bytes, rather
 // than that the bytes are wrong.
@@ -128,7 +146,9 @@ impl Error for PktError
 //     println("${pkterror.is_truncation(PktBadVersion(4, 6))}")
 // ```
 pub fn is_truncation(e: PktError) -> Bool
-    todo("packet-nv.pkterror.is_truncation")
+    match e
+        PktTruncated(_, _, _) => true
+        _                     => false
 
 // Whether this reason means the bytes contradict the specification.
 //
@@ -150,7 +170,13 @@ pub fn is_truncation(e: PktError) -> Bool
 //     println("${pkterror.is_malformed(PktSpanOutOfRange(0, 64, 40))}")
 // ```
 pub fn is_malformed(e: PktError) -> Bool
-    todo("packet-nv.pkterror.is_malformed")
+    match e
+        PktBadLength(_, _)   => true
+        PktBadVersion(_, _)  => true
+        PktBadOption(_, _)   => true
+        PktBadArpShape(_, _) => true
+        PktBadChecksum(_, _) => true
+        _                    => false
 
 // Whether this reason means the CALLER made the mistake.
 //
@@ -169,7 +195,11 @@ pub fn is_malformed(e: PktError) -> Bool
 //     println("${pkterror.is_caller_fault(PktNoSuchLayer("tcp", "udp"))}")
 // ```
 pub fn is_caller_fault(e: PktError) -> Bool
-    todo("packet-nv.pkterror.is_caller_fault")
+    match e
+        PktSpanOutOfRange(_, _, _)  => true
+        PktNoSuchLayer(_, _)        => true
+        PktFieldOutOfRange(_, _, _) => true
+        _                           => false
 
 // A short stable code for a metric label or a counter: `"truncated"`,
 // `"bad_length"`, `"bad_option"`, and so on.
@@ -186,4 +216,14 @@ pub fn is_caller_fault(e: PktError) -> Bool
 //     println(pkterror.code(PktTruncated("ipv6", 40, 20)))
 // ```
 pub fn code(e: PktError) -> Str
-    todo("packet-nv.pkterror.code")
+    match e
+        PktTruncated(_, _, _)       => "truncated"
+        PktBadLength(_, _)          => "bad_length"
+        PktBadVersion(_, _)         => "bad_version"
+        PktBadOption(_, _)          => "bad_option"
+        PktBadArpShape(_, _)        => "bad_arp_shape"
+        PktExtChainTooLong(_, _)    => "ext_chain_too_long"
+        PktSpanOutOfRange(_, _, _)  => "span_out_of_range"
+        PktNoSuchLayer(_, _)        => "no_such_layer"
+        PktBadChecksum(_, _)        => "bad_checksum"
+        PktFieldOutOfRange(_, _, _) => "field_out_of_range"

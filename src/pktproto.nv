@@ -102,7 +102,20 @@ pub enum PktProtocol
 //     println(pktproto.protocol_name(pktproto.protocol_of(132)))
 // ```
 pub fn protocol_of(n: Int) -> PktProtocol
-    todo("packet-nv.pktproto.protocol_of")
+    match n
+        0  => PktProtoIpv6HopByHop
+        1  => PktProtoIcmp
+        6  => PktProtoTcp
+        17 => PktProtoUdp
+        41 => PktProtoIpv6
+        43 => PktProtoIpv6Route
+        44 => PktProtoIpv6Frag
+        50 => PktProtoEsp
+        51 => PktProtoAh
+        58 => PktProtoIcmpv6
+        59 => PktProtoIpv6NoNext
+        60 => PktProtoIpv6Dest
+        _  => PktProtoOther(n)
 
 // The eight-bit field value a protocol is written as.
 //
@@ -116,7 +129,20 @@ pub fn protocol_of(n: Int) -> PktProtocol
 //     println("${pktproto.protocol_number(PktProtoUdp)}")
 // ```
 pub fn protocol_number(p: PktProtocol) -> Int
-    todo("packet-nv.pktproto.protocol_number")
+    match p
+        PktProtoIpv6HopByHop  => 0
+        PktProtoIcmp          => 1
+        PktProtoTcp           => 6
+        PktProtoUdp           => 17
+        PktProtoIpv6          => 41
+        PktProtoIpv6Route     => 43
+        PktProtoIpv6Frag      => 44
+        PktProtoEsp           => 50
+        PktProtoAh            => 51
+        PktProtoIcmpv6        => 58
+        PktProtoIpv6NoNext    => 59
+        PktProtoIpv6Dest      => 60
+        PktProtoOther(number) => number
 
 // The IANA name, lowercase: `"tcp"`, `"udp"`, `"icmp"`, `"icmpv6"`,
 // `"hopopt"`, `"ipv6-route"`, `"ipv6-frag"`, `"esp"`, `"ah"`,
@@ -133,7 +159,20 @@ pub fn protocol_number(p: PktProtocol) -> Int
 //     println(pktproto.protocol_name(PktProtoOther(89)))
 // ```
 pub fn protocol_name(p: PktProtocol) -> Str
-    todo("packet-nv.pktproto.protocol_name")
+    match p
+        PktProtoIpv6HopByHop  => "hopopt"
+        PktProtoIcmp          => "icmp"
+        PktProtoTcp           => "tcp"
+        PktProtoUdp           => "udp"
+        PktProtoIpv6          => "ipv6"
+        PktProtoIpv6Route     => "ipv6-route"
+        PktProtoIpv6Frag      => "ipv6-frag"
+        PktProtoEsp           => "esp"
+        PktProtoAh            => "ah"
+        PktProtoIcmpv6        => "icmpv6"
+        PktProtoIpv6NoNext    => "ipv6-nonxt"
+        PktProtoIpv6Dest      => "ipv6-opts"
+        PktProtoOther(number) => "${number}"
 
 // Whether this value names an IPv6 extension header rather than an
 // upper-layer protocol.
@@ -155,7 +194,14 @@ pub fn protocol_name(p: PktProtocol) -> Str
 //     println("${pktproto.is_extension_header(PktProtoIpv6NoNext)}")
 // ```
 pub fn is_extension_header(p: PktProtocol) -> Bool
-    todo("packet-nv.pktproto.is_extension_header")
+    match p
+        PktProtoIpv6HopByHop => true
+        PktProtoIpv6Route    => true
+        PktProtoIpv6Frag     => true
+        PktProtoEsp          => true
+        PktProtoAh           => true
+        PktProtoIpv6Dest     => true
+        _                    => false
 
 // Whether an ICMPv6 checksum is required over this protocol's
 // pseudo-header, which is to say whether the protocol is ICMPv6.
@@ -174,4 +220,6 @@ pub fn is_extension_header(p: PktProtocol) -> Bool
 //     println("${pktproto.needs_pseudo_header(PktProtoIcmp)}")
 // ```
 pub fn needs_pseudo_header(p: PktProtocol) -> Bool
-    todo("packet-nv.pktproto.needs_pseudo_header")
+    match p
+        PktProtoIcmpv6 => true
+        _              => false

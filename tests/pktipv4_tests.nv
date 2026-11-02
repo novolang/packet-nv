@@ -1,9 +1,9 @@
 // pktipv4_tests.nv — the three lengths, the option walk, and what a
 // fragment does and does not carry.
 //
-// RED ON PURPOSE.  The fixture is the twenty-byte header of RFC 791
-// section 3.1 with a total length of twenty-eight and an option-free
-// internet header length of five.
+// The fixture is the twenty-byte header of RFC 791 section 3.1 with a
+// total length of twenty-eight and an option-free internet header
+// length of five.
 
 use std.test
 use std.bytes

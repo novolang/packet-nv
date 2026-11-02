@@ -62,6 +62,11 @@
 // tcpdump on a sender's own machine shows a wall of bad checksums that
 // are not bad.
 
+use ip
+use pktproto
+use pktspan
+use pkterror
+
 // The verdict on a checksum.
 //
 // Four cases, because "valid" and "wrong" cannot describe a checksum
@@ -155,7 +160,14 @@ pub struct PktPseudo
 //     println("${p.length}")
 // ```
 pub fn pseudo_ipv4(source: Ipv4, destination: Ipv4, protocol: PktProtocol, length: Int) -> PktPseudo
-    todo("packet-nv.pktsum.pseudo_ipv4")
+    var h = bytes.zeros(12)
+    h = ip.ipv4_to_bytes(var h, 0, source)
+    h = ip.ipv4_to_bytes(var h, 4, destination)
+    h = bytes.set_u8(h, 8, 0)
+    h = bytes.set_u8(h, 9, pktproto.protocol_number(protocol))
+    h = bytes.set_u16_be(h, 10, length)
+    PktPseudo { header: h, length: length, protocol: pktproto.protocol_number(protocol),
+                over_ipv6: false }
 
 // The forty-byte IPv6 pseudo-header (RFC 8200 section 8.1).
 //
@@ -180,7 +192,13 @@ pub fn pseudo_ipv4(source: Ipv4, destination: Ipv4, protocol: PktProtocol, lengt
 // ```
 pub fn pseudo_ipv6(source: Ipv6, destination: Ipv6, next_header: PktProtocol,
                    length: Int) -> PktPseudo
-    todo("packet-nv.pktsum.pseudo_ipv6")
+    var h = bytes.zeros(40)
+    h = ip.ipv6_to_bytes(var h, 0, source)
+    h = ip.ipv6_to_bytes(var h, 16, destination)
+    h = bytes.set_u32_be(h, 32, length)
+    h = bytes.set_u8(h, 39, pktproto.protocol_number(next_header))
+    PktPseudo { header: h, length: length, protocol: pktproto.protocol_number(next_header),
+                over_ipv6: true }
 
 // The pseudo-header as the bytes the sum runs over: twelve for IPv4,
 // forty for IPv6.
@@ -200,7 +218,8 @@ pub fn pseudo_ipv6(source: Ipv6, destination: Ipv6, next_header: PktProtocol,
 //     println(bytes.to_hex(pktsum.pseudo_bytes(p)))
 // ```
 pub fn pseudo_bytes(p: PktPseudo) -> Bytes
-    todo("packet-nv.pktsum.pseudo_bytes")
+    let h = p.header
+    bytes.clone(h)
 
 // The upper-layer packet length the pseudo-header carries.
 //
@@ -213,7 +232,7 @@ pub fn pseudo_bytes(p: PktPseudo) -> Bytes
 //     println("${pktsum.pseudo_length(pktsum.pseudo_ipv4(ip.ipv4_zero(), ip.ipv4_zero(), PktProtoTcp, 20))}")
 // ```
 pub fn pseudo_length(p: PktPseudo) -> Int
-    todo("packet-nv.pktsum.pseudo_length")
+    p.length
 
 // The one's-complement sum of a span, before folding and before
 // complementing.
@@ -235,7 +254,17 @@ pub fn pseudo_length(p: PktPseudo) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn ones_complement_sum(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
-    todo("packet-nv.pktsum.ones_complement_sum")
+    if not pktspan.fits(buf, s)
+        return Err(PktSpanOutOfRange(s.off, s.len, bytes.len(buf)))
+    let last = s.off + s.len
+    var total = 0
+    var off = s.off
+    while off + 1 < last
+        total = total + (bytes.u16_be_at(buf, off) ?? 0)
+        off = off + 2
+    if off < last
+        total = total + (bytes.byte_at(buf, off) ?? 0) * 256
+    Ok(total)
 
 // Fold a raw sum's carries back in and complement it, giving the
 // sixteen-bit value that goes in the field.
@@ -252,7 +281,13 @@ pub fn ones_complement_sum(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
 //     println("${pktsum.ones_complement_fold(0x1FFFF)}")
 // ```
 pub fn ones_complement_fold(sum: Int) -> Int
-    todo("packet-nv.pktsum.ones_complement_fold")
+    var s = sum
+    while s > 0xFFFF
+        // The carry that lands on 0x10000 is folded again rather than
+        // treated as zero: 0x1FFFF folds to 1, not to 0, which is what
+        // makes the answer agree with RFC 1071's own loop.
+        s = s % 65536 + s / 65536
+    0xFFFF - s
 
 // The checksum of a span, with no pseudo-header.
 //
@@ -272,7 +307,8 @@ pub fn ones_complement_fold(sum: Int) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn checksum_of(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
-    todo("packet-nv.pktsum.checksum_of")
+    let raw = ones_complement_sum(buf, s)!
+    Ok(ones_complement_fold(raw))
 
 // The checksum of a span with a pseudo-header prepended.
 //
@@ -294,7 +330,9 @@ pub fn checksum_of(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn checksum_with_pseudo(buf: Bytes, s: PktSpan, p: PktPseudo) -> Result<Int, PktError>
-    todo("packet-nv.pktsum.checksum_with_pseudo")
+    let head = ones_complement_sum(p.header, pktspan.whole(p.header))!
+    let body = ones_complement_sum(buf, s)!
+    Ok(ones_complement_fold(head + body))
 
 // The verdict for a protocol where a zero checksum means zero.
 //
@@ -311,7 +349,9 @@ pub fn checksum_with_pseudo(buf: Bytes, s: PktSpan, p: PktPseudo) -> Result<Int,
 //     println(pktsum.checksum_reason(pktsum.compare(0x1234, 0x0000)))
 // ```
 pub fn compare(computed: Int, carried: Int) -> PktChecksum
-    todo("packet-nv.pktsum.compare")
+    if computed == carried
+        return PktChecksumValid
+    PktChecksumWrong(computed, carried)
 
 // The verdict for UDP over IPv4, where a carried zero means the sender
 // did not compute one.
@@ -333,7 +373,9 @@ pub fn compare(computed: Int, carried: Int) -> PktChecksum
 //     println(pktsum.checksum_reason(pktsum.compare_udp_ipv4(0x1234, 0x0000)))
 // ```
 pub fn compare_udp_ipv4(computed: Int, carried: Int) -> PktChecksum
-    todo("packet-nv.pktsum.compare_udp_ipv4")
+    if carried == 0
+        return PktChecksumAbsent
+    compare(computed, carried)
 
 // The verdict when the covered bytes are not all present.
 //
@@ -348,7 +390,7 @@ pub fn compare_udp_ipv4(computed: Int, carried: Int) -> PktChecksum
 //     println(pktsum.checksum_reason(pktsum.unverifiable("snapshot length")))
 // ```
 pub fn unverifiable(why: Str) -> PktChecksum
-    todo("packet-nv.pktsum.unverifiable")
+    PktChecksumUnverifiable(why)
 
 // Whether the verdict is `PktChecksumValid`.
 //
@@ -367,7 +409,15 @@ pub fn unverifiable(why: Str) -> PktChecksum
 //     println("${pktsum.is_valid(PktChecksumAbsent)}")
 // ```
 pub fn is_valid(c: PktChecksum) -> Bool
-    todo("packet-nv.pktsum.is_valid")
+    match c
+        PktChecksumValid => true
+        _                => false
+
+// Four lowercase hex digits of a sixteen-bit value, for the two numbers
+// a wrong checksum reports.  Checksums are compared in hex, and the
+// field is a fixed two bytes, so the digits are zero-padded.
+fn hex_word(v: Int) -> Str
+    bytes.to_hex(bytes.u16_be(v))
 
 // A one-line description of the verdict, for a display.
 //
@@ -381,7 +431,12 @@ pub fn is_valid(c: PktChecksum) -> Bool
 //     println(pktsum.checksum_reason(PktChecksumWrong(0x1234, 0)))
 // ```
 pub fn checksum_reason(c: PktChecksum) -> Str
-    todo("packet-nv.pktsum.checksum_reason")
+    match c
+        PktChecksumValid             => "ok"
+        PktChecksumWrong(want, got)  =>
+            "wrong: computed 0x${hex_word(want)}, carried 0x${hex_word(got)}"
+        PktChecksumAbsent            => "not computed by the sender"
+        PktChecksumUnverifiable(why) => "unverifiable: ${why}"
 
 // A short stable code for a counter: `"valid"`, `"wrong"`,
 // `"absent"`, `"unverifiable"`.
@@ -395,7 +450,11 @@ pub fn checksum_reason(c: PktChecksum) -> Str
 //     println(pktsum.checksum_code(PktChecksumUnverifiable("offload")))
 // ```
 pub fn checksum_code(c: PktChecksum) -> Str
-    todo("packet-nv.pktsum.checksum_code")
+    match c
+        PktChecksumValid           => "valid"
+        PktChecksumWrong(_, _)     => "wrong"
+        PktChecksumAbsent          => "absent"
+        PktChecksumUnverifiable(_) => "unverifiable"
 
 // The value a UDP sender writes when the computed checksum is zero.
 //
@@ -417,7 +476,9 @@ pub fn checksum_code(c: PktChecksum) -> Str
 //     println("${pktsum.udp_transmit_value(0x1234)}")
 // ```
 pub fn udp_transmit_value(computed: Int) -> Int
-    todo("packet-nv.pktsum.udp_transmit_value")
+    if computed == 0
+        return 0xFFFF
+    computed
 
 // Whether a carried zero means "not computed" for this protocol.
 //
@@ -435,7 +496,9 @@ pub fn udp_transmit_value(computed: Int) -> Int
 //     println("${pktsum.zero_means_absent(PktProtoUdp, true)}")
 // ```
 pub fn zero_means_absent(p: PktProtocol, over_ipv6: Bool) -> Bool
-    todo("packet-nv.pktsum.zero_means_absent")
+    match p
+        PktProtoUdp => not over_ipv6
+        _           => false
 
 // A checksum updated for a field that changed, without re-summing the
 // packet.
@@ -459,4 +522,5 @@ pub fn zero_means_absent(p: PktProtocol, over_ipv6: Bool) -> Bool
 //     println("${pktsum.incremental_update(0xB861, 0x4000, 0x0000)}")
 // ```
 pub fn incremental_update(checksum: Int, old: Int, new: Int) -> Int
-    todo("packet-nv.pktsum.incremental_update")
+    let raw = 0xFFFF - checksum + (0xFFFF - old) + new
+    ones_complement_fold(raw)

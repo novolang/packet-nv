@@ -55,6 +55,65 @@
 // arrives as 0x87.  A program comparing the whole byte against 7 never
 // finds it.  `option_number` is what a filter compares.
 
+use ip
+use pkterror
+use pktproto
+use pktspan
+use pktsum
+
+// The one parse both entry points run.  A total length of zero is the
+// only thing that separates `parse` from `parse_offloaded`, so it is an
+// argument here rather than a second copy of the version and length
+// checks.
+fn read_header(buf: Bytes, at: PktSpan, offloaded: Bool) -> Result<PktIpv4, PktError>
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    if at.len < 20
+        return Err(PktTruncated("ipv4", 20, at.len))
+    let first = pktspan.u8_at(buf, at, 0)!
+    let version = first / 16
+    if version != 4
+        return Err(PktBadVersion(4, version))
+    let ihl = first % 16
+    if ihl < 5
+        return Err(PktBadLength("ihl", ihl))
+    let hlen = ihl * 4
+    if hlen > at.len
+        return Err(PktTruncated("ipv4", hlen, at.len))
+    let total = pktspan.u16_be_at(buf, at, 2)!
+    if not offloaded and total == 0
+        return Err(PktBadLength("total_length", 0))
+    var limit = total
+    if offloaded and total == 0
+        limit = at.len
+    if hlen > limit
+        return Err(PktBadLength("total_length", total))
+    if limit > at.len
+        return Err(PktTruncated("ipv4", limit, at.len))
+    let head_span = pktspan.span(at.off, hlen)
+    let opt_span = pktspan.span(at.off + 20, hlen - 20)
+    let body_span = pktspan.span(at.off + hlen, limit - hlen)
+    Ok(PktIpv4 { header: head_span, options: opt_span, payload: body_span })
+
+// A one-byte field of the fixed header.  The parse checked the span, so
+// only a caller holding a header from another buffer can see an error.
+fn field_u8(buf: Bytes, h: PktIpv4, off: Int) -> Result<Int, PktError>
+    pktspan.u8_at(buf, h.header, off)
+
+// A sixteen-bit field of the fixed header, on the same terms.
+fn field_u16(buf: Bytes, h: PktIpv4, off: Int) -> Result<Int, PktError>
+    pktspan.u16_be_at(buf, h.header, off)
+
+// The value the header's checksum field should hold: the sum over the
+// header with the field itself counted as zero, folded and complemented.
+// The field sits at offset ten, so the sum runs either side of it.
+fn header_checksum(buf: Bytes, head: PktSpan) -> Result<Int, PktError>
+    let before = pktspan.span(head.off, 10)
+    let after = pktspan.span(head.off + 12, head.len - 12)
+    let lo = pktsum.ones_complement_sum(buf, before)!
+    let hi = pktsum.ones_complement_sum(buf, after)!
+    Ok(pktsum.ones_complement_fold(lo + hi))
+
 // An IPv4 header, as three spans into the caller's buffer.
 //
 // ```novo
@@ -126,7 +185,7 @@ pub struct PktIpv4Option
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
-    todo("packet-nv.pktipv4.parse")
+    read_header(buf, at, false)
 
 // Read an IPv4 header, accepting a total length of zero.
 //
@@ -151,7 +210,7 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_offloaded(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
-    todo("packet-nv.pktipv4.parse_offloaded")
+    read_header(buf, at, true)
 
 // Read an IPv4 header and refuse one whose checksum is wrong.
 //
@@ -173,7 +232,15 @@ pub fn parse_offloaded(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_verified(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
-    todo("packet-nv.pktipv4.parse_verified")
+    let h = read_header(buf, at, false)!
+    let verdict = verify_checksum(buf, h)!
+    match verdict
+        PktChecksumValid            => Ok(h)
+        PktChecksumWrong(want, got) => Err(PktBadChecksum(want, got))
+        // cov: skip — verify_checksum answers a valid or a wrong checksum and never these two
+        PktChecksumAbsent           => Err(PktBadChecksum(0, field_u16(buf, h, 10)!))
+        // cov: skip — a header the parse read out of this buffer is all present in it
+        PktChecksumUnverifiable(_)  => Err(PktBadChecksum(0, field_u16(buf, h, 10)!))
 
 // The version nibble, which `parse` has already checked is 4.
 //
@@ -192,7 +259,8 @@ pub fn parse_verified(buf: Bytes, at: PktSpan) -> Result<PktIpv4, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn version(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.version")
+    let first = field_u8(buf, h, 0)!
+    Ok(first / 16)
 
 // The header length in BYTES, not in the four-byte words the field
 // holds.
@@ -217,7 +285,8 @@ pub fn version(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn header_length(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.header_length")
+    let first = field_u8(buf, h, 0)!
+    Ok(first % 16 * 4)
 
 // The differentiated services code point: the top six bits of the
 // second byte (RFC 2474 section 3).
@@ -241,7 +310,8 @@ pub fn header_length(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn dscp(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.dscp")
+    let tos = field_u8(buf, h, 1)!
+    Ok(tos / 4)
 
 // The explicit congestion notification bits: the low two bits of the
 // second byte (RFC 3168 section 5).
@@ -265,7 +335,8 @@ pub fn dscp(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ecn(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.ecn")
+    let tos = field_u8(buf, h, 1)!
+    Ok(tos % 4)
 
 // The total length: the header and the payload together, in bytes.
 //
@@ -287,7 +358,7 @@ pub fn ecn(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn total_length(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.total_length")
+    field_u16(buf, h, 2)
 
 // The identification field: the number that groups the fragments of
 // one datagram.
@@ -312,7 +383,7 @@ pub fn total_length(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn identification(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.identification")
+    field_u16(buf, h, 4)
 
 // The don't-fragment flag.
 //
@@ -338,7 +409,8 @@ pub fn identification(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn dont_fragment(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv4.dont_fragment")
+    let flags = field_u16(buf, h, 6)!
+    Ok(flags / 16384 % 2 == 1)
 
 // The more-fragments flag.
 //
@@ -361,7 +433,8 @@ pub fn dont_fragment(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn more_fragments(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv4.more_fragments")
+    let flags = field_u16(buf, h, 6)!
+    Ok(flags / 8192 % 2 == 1)
 
 // The fragment offset in BYTES.
 //
@@ -386,7 +459,8 @@ pub fn more_fragments(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn fragment_offset(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.fragment_offset")
+    let flags = field_u16(buf, h, 6)!
+    Ok(flags % 8192 * 8)
 
 // Whether the datagram is a fragment of a larger one.
 //
@@ -411,7 +485,10 @@ pub fn fragment_offset(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn is_fragment(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv4.is_fragment")
+    let flags = field_u16(buf, h, 6)!
+    let more = flags / 8192 % 2 == 1
+    let offset = flags % 8192 * 8
+    Ok(more or offset != 0)
 
 // Whether this fragment is the one carrying the transport header.
 //
@@ -436,7 +513,8 @@ pub fn is_fragment(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn has_transport_header(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv4.has_transport_header")
+    let flags = field_u16(buf, h, 6)!
+    Ok(flags % 8192 == 0)
 
 // The time to live.
 //
@@ -459,7 +537,7 @@ pub fn has_transport_header(buf: Bytes, h: PktIpv4) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ttl(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.ttl")
+    field_u8(buf, h, 8)
 
 // What the payload is: TCP, UDP, ICMP or something else.
 //
@@ -484,7 +562,8 @@ pub fn ttl(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn protocol(buf: Bytes, h: PktIpv4) -> Result<PktProtocol, PktError>
-    todo("packet-nv.pktipv4.protocol")
+    let n = field_u8(buf, h, 9)!
+    Ok(pktproto.protocol_of(n))
 
 // The header checksum as the packet carries it.
 //
@@ -506,7 +585,7 @@ pub fn protocol(buf: Bytes, h: PktIpv4) -> Result<PktProtocol, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn checksum(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.checksum")
+    field_u16(buf, h, 10)
 
 // The source address.
 //
@@ -532,7 +611,8 @@ pub fn checksum(buf: Bytes, h: PktIpv4) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn source(buf: Bytes, h: PktIpv4) -> Ipv4
-    todo("packet-nv.pktipv4.source")
+    let head = h.header
+    ip.ipv4_from_bytes(buf, head.off + 12)
 
 // The destination address.
 //
@@ -551,7 +631,8 @@ pub fn source(buf: Bytes, h: PktIpv4) -> Ipv4
 //         Err(e) => println(e.message())
 // ```
 pub fn destination(buf: Bytes, h: PktIpv4) -> Ipv4
-    todo("packet-nv.pktipv4.destination")
+    let head = h.header
+    ip.ipv4_from_bytes(buf, head.off + 16)
 
 // The four bytes of the source address, as a span.
 //
@@ -571,7 +652,8 @@ pub fn destination(buf: Bytes, h: PktIpv4) -> Ipv4
 //         Err(e) => println(e.message())
 // ```
 pub fn source_span(h: PktIpv4) -> PktSpan
-    todo("packet-nv.pktipv4.source_span")
+    let head = h.header
+    pktspan.span(head.off + 12, 4)
 
 // The four bytes of the destination address, as a span.
 //
@@ -587,7 +669,8 @@ pub fn source_span(h: PktIpv4) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn destination_span(h: PktIpv4) -> PktSpan
-    todo("packet-nv.pktipv4.destination_span")
+    let head = h.header
+    pktspan.span(head.off + 16, 4)
 
 // The payload, narrowed to the total length.
 //
@@ -607,7 +690,7 @@ pub fn destination_span(h: PktIpv4) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn payload(h: PktIpv4) -> PktSpan
-    todo("packet-nv.pktipv4.payload")
+    h.payload
 
 // Walk the option area and answer every option in it.
 //
@@ -635,7 +718,27 @@ pub fn payload(h: PktIpv4) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn options(buf: Bytes, h: PktIpv4) -> Result<[PktIpv4Option], PktError>
-    todo("packet-nv.pktipv4.options")
+    let area = h.options
+    var out: [PktIpv4Option] = []
+    var off = 0
+    while off < area.len
+        let kind = pktspan.u8_at(buf, area, off)!
+        if kind == 0
+            return Ok(out)
+        if kind == 1
+            out = list.push(out, PktIpv4Option { span: pktspan.span(area.off + off, 1) })
+            off = off + 1
+        else
+            if off + 2 > area.len
+                return Err(PktBadOption(kind, "the length byte is past the end of the option area"))
+            let len = pktspan.u8_at(buf, area, off + 1)!
+            if len < 2
+                return Err(PktBadOption(kind, "a length below two cannot advance the walk"))
+            if off + len > area.len
+                return Err(PktBadOption(kind, "the option runs past the end of the option area"))
+            out = list.push(out, PktIpv4Option { span: pktspan.span(area.off + off, len) })
+            off = off + len
+    Ok(out)
 
 // The whole option type byte, copied flag and class and number
 // together.
@@ -659,7 +762,7 @@ pub fn options(buf: Bytes, h: PktIpv4) -> Result<[PktIpv4Option], PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_kind(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.option_kind")
+    pktspan.u8_at(buf, o.span, 0)
 
 // The option number: bits 4 to 0 of the type byte (RFC 791 section
 // 3.1).
@@ -684,7 +787,8 @@ pub fn option_kind(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_number(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.option_number")
+    let kind = pktspan.u8_at(buf, o.span, 0)!
+    Ok(kind % 32)
 
 // The option class: bits 6 and 5 of the type byte.
 //
@@ -706,7 +810,8 @@ pub fn option_number(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_class(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.option_class")
+    let kind = pktspan.u8_at(buf, o.span, 0)!
+    Ok(kind / 32 % 4)
 
 // The copied flag: bit 7 of the type byte.
 //
@@ -729,7 +834,8 @@ pub fn option_class(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_is_copied(buf: Bytes, o: PktIpv4Option) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv4.option_is_copied")
+    let kind = pktspan.u8_at(buf, o.span, 0)!
+    Ok(kind / 128 == 1)
 
 // The option's length in bytes, including the type and length bytes.
 //
@@ -751,7 +857,10 @@ pub fn option_is_copied(buf: Bytes, o: PktIpv4Option) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_length(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv4.option_length")
+    let kind = pktspan.u8_at(buf, o.span, 0)!
+    if kind == 0 or kind == 1
+        return Ok(1)
+    pktspan.u8_at(buf, o.span, 1)
 
 // The option's data: everything after the type and length bytes.
 //
@@ -774,7 +883,16 @@ pub fn option_length(buf: Bytes, o: PktIpv4Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn option_data_span(buf: Bytes, o: PktIpv4Option) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktipv4.option_data_span")
+    let s = o.span
+    let kind = pktspan.u8_at(buf, s, 0)!
+    if kind == 0 or kind == 1
+        return Ok(pktspan.span(s.off, 0))
+    if s.len < 2
+        return Err(PktBadOption(kind, "the option carries no length byte"))
+    let len = pktspan.u8_at(buf, s, 1)!
+    if len < 2 or len > s.len
+        return Err(PktBadOption(kind, "the length byte does not measure the option"))
+    Ok(pktspan.span(s.off + 2, s.len - 2))
 
 // The option's name: `"eool"`, `"nop"`, `"lsrr"`, `"rr"`, `"ssrr"`,
 // `"timestamp"`, `"router-alert"`, or the number.
@@ -788,7 +906,15 @@ pub fn option_data_span(buf: Bytes, o: PktIpv4Option) -> Result<PktSpan, PktErro
 //     println(pktipv4.option_name(7))
 // ```
 pub fn option_name(number: Int) -> Str
-    todo("packet-nv.pktipv4.option_name")
+    match number
+        0  => "eool"
+        1  => "nop"
+        3  => "lsrr"
+        7  => "rr"
+        9  => "ssrr"
+        20 => "router-alert"
+        68 => "timestamp"
+        _  => "${number}"
 
 // Verify the header checksum.
 //
@@ -816,7 +942,12 @@ pub fn option_name(number: Int) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn verify_checksum(buf: Bytes, h: PktIpv4) -> Result<PktChecksum, PktError>
-    todo("packet-nv.pktipv4.verify_checksum")
+    let head = h.header
+    if not pktspan.fits(buf, head)
+        return Ok(pktsum.unverifiable("the header is not all present in this buffer"))
+    let computed = header_checksum(buf, head)!
+    let carried = pktspan.u16_be_at(buf, head, 10)!
+    Ok(pktsum.compare(computed, carried))
 
 // Recompute the header checksum and write it into the buffer.
 //
@@ -844,7 +975,13 @@ pub fn verify_checksum(buf: Bytes, h: PktIpv4) -> Result<PktChecksum, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn set_checksum(buf: Bytes, h: PktIpv4) -> Result<Bytes, PktError>
-    todo("packet-nv.pktipv4.set_checksum")
+    let head = h.header
+    if not pktspan.fits(buf, head)
+        return Err(PktSpanOutOfRange(head.off, head.len, bytes.len(buf)))
+    let computed = header_checksum(buf, head)!
+    var out = bytes.clone(buf)
+    out = bytes.set_u16_be(out, head.off + 10, computed)
+    Ok(out)
 
 // The pseudo-header for this datagram's transport checksum.
 //
@@ -870,7 +1007,9 @@ pub fn set_checksum(buf: Bytes, h: PktIpv4) -> Result<Bytes, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn pseudo(buf: Bytes, h: PktIpv4) -> Result<PktPseudo, PktError>
-    todo("packet-nv.pktipv4.pseudo")
+    let proto = protocol(buf, h)!
+    let upper = payload(h).len
+    Ok(pktsum.pseudo_ipv4(source(buf, h), destination(buf, h), proto, upper))
 
 // Pad an option area to a multiple of four bytes with end-of-option
 // bytes.
@@ -890,7 +1029,13 @@ pub fn pseudo(buf: Bytes, h: PktIpv4) -> Result<PktPseudo, PktError>
 //     println("${bytes.len(pktipv4.pad_options(bytes.zeros(6)))}")
 // ```
 pub fn pad_options(options: Bytes) -> Bytes
-    todo("packet-nv.pktipv4.pad_options")
+    let n = bytes.len(options)
+    let pad = (4 - n % 4) % 4
+    // The pad bytes a fresh buffer holds are zero, which is the
+    // end-of-option-list value RFC 791 pads with.
+    var out = bytes.zeros(n + pad)
+    out = bytes.copy_into(out, 0, options, 0, n)
+    out
 
 // Build an IPv4 datagram.
 //
@@ -919,4 +1064,39 @@ pub fn pad_options(options: Bytes) -> Bytes
 // ```
 pub fn build(protocol: PktProtocol, source: Ipv4, destination: Ipv4, ttl: Int, identification: Int,
              dont_fragment: Bool, options: Bytes, payload: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pktipv4.build")
+    if ttl < 0 or ttl > 255
+        return Err(PktFieldOutOfRange("ttl", ttl, 255))
+    if identification < 0 or identification > 65535
+        return Err(PktFieldOutOfRange("identification", identification, 65535))
+    let olen = bytes.len(options)
+    if olen > 40
+        return Err(PktBadLength("options", olen))
+    if olen % 4 != 0
+        return Err(PktBadLength("options", olen))
+    let hlen = 20 + olen
+    let plen = bytes.len(payload)
+    let total = hlen + plen
+    if total > 65535
+        return Err(PktFieldOutOfRange("total_length", total, 65535))
+    var flags = 0
+    if dont_fragment
+        flags = 0x4000
+    var out = bytes.zeros(total)
+    // Version four in the high nibble, the header length in words in
+    // the low one: five plus one per four option bytes.
+    out = bytes.set_u8(out, 0, 4 * 16 + 5 + olen / 4)
+    out = bytes.set_u8(out, 1, 0)
+    out = bytes.set_u16_be(out, 2, total)
+    out = bytes.set_u16_be(out, 4, identification)
+    out = bytes.set_u16_be(out, 6, flags)
+    out = bytes.set_u8(out, 8, ttl)
+    out = bytes.set_u8(out, 9, pktproto.protocol_number(protocol))
+    out = bytes.set_u16_be(out, 10, 0)
+    out = ip.ipv4_to_bytes(var out, 12, source)
+    out = ip.ipv4_to_bytes(var out, 16, destination)
+    out = bytes.copy_into(out, 20, options, 0, olen)
+    out = bytes.copy_into(out, hlen, payload, 0, plen)
+    let head = pktspan.span(0, hlen)
+    let sum = header_checksum(out, head)!
+    out = bytes.set_u16_be(out, 10, sum)
+    Ok(out)

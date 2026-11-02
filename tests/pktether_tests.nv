@@ -1,9 +1,9 @@
 // pktether_tests.nv — the two ways the field after the addresses is
 // read, and the tag chain in front of it.
 //
-// RED ON PURPOSE.  What is asserted is that 1536 is the boundary
-// between a length and a type, that a tag stack moves the ethertype,
-// and that a builder refuses a VLAN identifier rather than masking it.
+// What is asserted is that 1536 is the boundary between a length and a
+// type, that a tag stack moves the ethertype, and that a builder
+// refuses a VLAN identifier rather than masking it.
 
 use std.test
 use std.bytes

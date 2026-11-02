@@ -1,10 +1,9 @@
 // pktipv6_tests.nv — the extension-header chain, which is where every
 // IPv6 parser goes wrong.
 //
-// RED ON PURPOSE.  The fixture is a forty-byte header whose
-// next-header byte names a hop-by-hop options header, which in turn
-// names UDP — the shape that makes `next_header` and `upper_layer`
-// different answers.
+// The fixture is a forty-byte header whose next-header byte names a
+// hop-by-hop options header, which in turn names UDP — the shape that
+// makes `next_header` and `upper_layer` different answers.
 
 use std.test
 use std.bytes

@@ -1,9 +1,9 @@
 // pkttcp_tests.nv — what a sequence number advances by, what a window
 // means, and how an option walk is made to terminate.
 //
-// RED ON PURPOSE.  The fixture is a SYN with the four options a modern
-// stack sends: maximum segment size, SACK-permitted, timestamps and
-// window scale, with the no-operation bytes that align them.
+// The fixture is a SYN with the four options a modern stack sends:
+// maximum segment size, SACK-permitted, timestamps and window scale,
+// with the no-operation bytes that align them.
 
 use std.test
 use std.bytes

@@ -38,6 +38,36 @@
 // and everything about what the field means.
 // `pktsum.udp_transmit_value` is the rule and `build` applies it.
 
+use pktspan
+use pktsum
+use pkterror
+use pktproto
+
+// A port is a sixteen-bit field, and a value the caller got wrong is
+// refused rather than written truncated into a different port.
+fn checked_port(name: Str, value: Int) -> Result<Int, PktError>
+    if value < 0 or value > 65535
+        return Err(PktFieldOutOfRange(name, value, 65535))
+    Ok(value)
+
+// The eight-byte header both builders write, with the checksum field
+// left zero and the length counting the header itself, so the builder
+// that checksums sums the datagram as it stands.
+fn datagram(source_port: Int, destination_port: Int, payload: Bytes) -> Result<Bytes, PktError>
+    let sp = checked_port("source_port", source_port)!
+    let dp = checked_port("destination_port", destination_port)!
+    let plen = bytes.len(payload)
+    let total = 8 + plen
+    if total > 65535
+        return Err(PktBadLength("udp_length", total))
+    var out = bytes.zeros(total)
+    out = bytes.set_u16_be(out, 0, sp)
+    out = bytes.set_u16_be(out, 2, dp)
+    out = bytes.set_u16_be(out, 4, total)
+    out = bytes.set_u16_be(out, 6, 0)
+    out = bytes.copy_into(out, 8, payload, 0, plen)
+    Ok(out)
+
 // A UDP header, as two spans into the caller's buffer.
 //
 // ```novo
@@ -76,7 +106,18 @@ pub struct PktUdp
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktUdp, PktError>
-    todo("packet-nv.pktudp.parse")
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    if at.len < 8
+        return Err(PktTruncated("udp", 8, at.len))
+    let claimed = pktspan.u16_be_at(buf, at, 4)!
+    if claimed < 8
+        return Err(PktBadLength("udp_length", claimed))
+    if claimed > at.len
+        return Err(PktTruncated("udp", claimed, at.len))
+    let head = pktspan.span(at.off, 8)
+    let body = pktspan.span(at.off + 8, claimed - 8)
+    Ok(PktUdp { header: head, payload: body })
 
 // The source port.
 //
@@ -99,7 +140,7 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktUdp, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn source_port(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
-    todo("packet-nv.pktudp.source_port")
+    pktspan.u16_be_at(buf, u.header, 0)
 
 // The destination port.
 //
@@ -118,7 +159,7 @@ pub fn source_port(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn destination_port(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
-    todo("packet-nv.pktudp.destination_port")
+    pktspan.u16_be_at(buf, u.header, 2)
 
 // The length field: the header AND the payload, in bytes.
 //
@@ -141,7 +182,7 @@ pub fn destination_port(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn length(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
-    todo("packet-nv.pktudp.length")
+    pktspan.u16_be_at(buf, u.header, 4)
 
 // The checksum as the header carries it.
 //
@@ -163,7 +204,7 @@ pub fn length(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn checksum(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
-    todo("packet-nv.pktudp.checksum")
+    pktspan.u16_be_at(buf, u.header, 6)
 
 // The payload, narrowed to the length field less eight.
 //
@@ -179,7 +220,23 @@ pub fn checksum(buf: Bytes, u: PktUdp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn payload(u: PktUdp) -> PktSpan
-    todo("packet-nv.pktudp.payload")
+    u.payload
+
+// The checksum over the pseudo-header and the covered bytes, with the
+// checksum field counted as the zero it was when the sender computed
+// it.  The field sits `at` bytes into the span and the sum runs either
+// side of it; a span that does not reach the field is summed whole.
+fn checksum_around_field(buf: Bytes, covered: PktSpan, p: PktPseudo,
+                         at: Int) -> Result<Int, PktError>
+    let head = p.header
+    let a = pktsum.ones_complement_sum(head, pktspan.whole(head))!
+    if covered.len < at + 2
+        let whole = pktsum.ones_complement_sum(buf, covered)!
+        return Ok(pktsum.ones_complement_fold(a + whole))
+    let b = pktsum.ones_complement_sum(buf, pktspan.span(covered.off, at))!
+    let c = pktsum.ones_complement_sum(buf, pktspan.span(covered.off + at + 2,
+                                                          covered.len - at - 2))!
+    Ok(pktsum.ones_complement_fold(a + b + c))
 
 // Verify the checksum over the pseudo-header, the header and the
 // payload.
@@ -219,7 +276,16 @@ pub fn payload(u: PktUdp) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn verify_checksum(buf: Bytes, u: PktUdp, p: PktPseudo) -> Result<PktChecksum, PktError>
-    todo("packet-nv.pktudp.verify_checksum")
+    let carried = checksum(buf, u)!
+    if carried == 0 and pktsum.zero_means_absent(PktProtoUdp, p.over_ipv6)
+        return Ok(PktChecksumAbsent)
+    // The checksum covers the length the pseudo-header declares, which
+    // for a faithful sender is the datagram and no padding behind it.
+    let covered = pktspan.span(u.header.off, pktsum.pseudo_length(p))
+    if not pktspan.fits(buf, covered)
+        return Ok(pktsum.unverifiable("the datagram is not all present"))
+    let computed = checksum_around_field(buf, covered, p, 6)!
+    Ok(pktsum.compare(computed, carried))
 
 // Build a UDP datagram with a checksum.
 //
@@ -245,7 +311,10 @@ pub fn verify_checksum(buf: Bytes, u: PktUdp, p: PktPseudo) -> Result<PktChecksu
 // ```
 pub fn build(source_port: Int, destination_port: Int, payload: Bytes,
              p: PktPseudo) -> Result<Bytes, PktError>
-    todo("packet-nv.pktudp.build")
+    var out = datagram(source_port, destination_port, payload)!
+    let sum = pktsum.checksum_with_pseudo(out, pktspan.whole(out), p)!
+    out = bytes.set_u16_be(out, 6, pktsum.udp_transmit_value(sum))
+    Ok(out)
 
 // Build a UDP datagram with a zero checksum, for IPv4 only.
 //
@@ -271,4 +340,4 @@ pub fn build(source_port: Int, destination_port: Int, payload: Bytes,
 // ```
 pub fn build_ipv4_without_checksum(source_port: Int, destination_port: Int,
                                    payload: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pktudp.build_ipv4_without_checksum")
+    datagram(source_port, destination_port, payload)

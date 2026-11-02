@@ -45,6 +45,36 @@
 // that handed this payload span straight to an application would hand
 // it the padding too.
 
+use pkterror
+use pktspan
+
+// Whether a value in the field after the addresses opens a VLAN tag
+// rather than naming a payload.  0x8100 is IEEE 802.1Q's tag protocol
+// identifier and 0x88A8 the outer one of an 802.1ad stack.
+fn opens_vlan_tag(value: Int) -> Bool
+    value == 0x8100 or value == 0x88A8
+
+// The two lowercase hexadecimal digits of one byte.
+fn hex_byte(v: Int) -> Str
+    let digits = "0123456789abcdef"
+    let hi = v / 16 % 16
+    let lo = v % 16
+    str.slice(digits, hi, hi + 1) + str.slice(digits, lo, lo + 1)
+
+// A number in lowercase hexadecimal with no prefix.  A display that
+// met a value the name tables have no entry for still shows its bytes.
+fn hex_text(value: Int) -> Str
+    if value == 0
+        return "0"
+    let digits = "0123456789abcdef"
+    var out = ""
+    var v = value
+    while v > 0
+        let d = v % 16
+        out = str.slice(digits, d, d + 1) + out
+        v = v / 16
+    out
+
 // An Ethernet frame, as spans into the caller's buffer.
 //
 // ```novo
@@ -146,7 +176,28 @@ pub struct PktVlanTag
 //         Err(x) => println(x.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktEthernet, PktError>
-    todo("packet-nv.pktether.parse")
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    var tags = 0
+    var more = true
+    while more
+        let at_field = 12 + tags * 4
+        if at_field + 2 > at.len
+            return Err(PktTruncated("ethernet", at_field + 2, at.len))
+        match pktspan.u16_be_at(buf, at, at_field)
+            Ok(v)  =>
+                if tags < 2 and opens_vlan_tag(v)
+                    tags = tags + 1
+                else
+                    more = false
+            Err(x) =>
+                // cov: skip — the tpid's two bytes were checked against the frame span above
+                return Err(x)
+    let header_len = 14 + tags * 4
+    Ok(PktEthernet { frame: at,
+                     header: pktspan.span(at.off, header_len),
+                     payload: pktspan.span(at.off + header_len, at.len - header_len),
+                     tag_count: tags })
 
 // The six bytes of the destination address, as a span.
 //
@@ -166,7 +217,8 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktEthernet, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn destination_span(e: PktEthernet) -> PktSpan
-    todo("packet-nv.pktether.destination_span")
+    let f = e.frame
+    pktspan.span(f.off, 6)
 
 // The six bytes of the source address, as a span.
 //
@@ -182,7 +234,8 @@ pub fn destination_span(e: PktEthernet) -> PktSpan
 //         Err(x) => println(x.message())
 // ```
 pub fn source_span(e: PktEthernet) -> PktSpan
-    todo("packet-nv.pktether.source_span")
+    let f = e.frame
+    pktspan.span(f.off + 6, 6)
 
 // Whether a destination address is a multicast one.
 //
@@ -203,7 +256,9 @@ pub fn source_span(e: PktEthernet) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn is_multicast(buf: Bytes, address: PktSpan) -> Result<Bool, PktError>
-    todo("packet-nv.pktether.is_multicast")
+    match pktspan.u8_at(buf, address, 0)
+        Ok(b)  => Ok(b % 2 == 1)
+        Err(x) => Err(x)
 
 // Whether an address is the broadcast address, `ff:ff:ff:ff:ff:ff`.
 //
@@ -220,7 +275,20 @@ pub fn is_multicast(buf: Bytes, address: PktSpan) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn is_broadcast(buf: Bytes, address: PktSpan) -> Result<Bool, PktError>
-    todo("packet-nv.pktether.is_broadcast")
+    if not pktspan.fits(buf, address)
+        return Err(PktSpanOutOfRange(address.off, address.len, bytes.len(buf)))
+    var all = true
+    var i = 0
+    while i < address.len
+        match pktspan.u8_at(buf, address, i)
+            Ok(b)  =>
+                if b != 0xFF
+                    all = false
+            Err(x) =>
+                // cov: skip — the address span was checked against the buffer before the loop
+                return Err(x)
+        i = i + 1
+    Ok(all)
 
 // An address in the usual `aa:bb:cc:dd:ee:ff` form, lowercase.
 //
@@ -239,7 +307,18 @@ pub fn is_broadcast(buf: Bytes, address: PktSpan) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn address_text(buf: Bytes, address: PktSpan) -> Result<Str, PktError>
-    todo("packet-nv.pktether.address_text")
+    if not pktspan.fits(buf, address)
+        return Err(PktSpanOutOfRange(address.off, address.len, bytes.len(buf)))
+    var parts = []
+    var i = 0
+    while i < address.len
+        match pktspan.u8_at(buf, address, i)
+            Ok(b)  => list.push(parts, hex_byte(b))
+            // cov: skip — the address span was checked against the buffer before the loop
+            Err(x) =>
+                return Err(x)
+        i = i + 1
+    Ok(str.join(parts, ":"))
 
 // The raw two bytes after the addresses and the tags, whatever they
 // mean.
@@ -265,7 +344,8 @@ pub fn address_text(buf: Bytes, address: PktSpan) -> Result<Str, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn length_or_type(buf: Bytes, e: PktEthernet) -> Result<Int, PktError>
-    todo("packet-nv.pktether.length_or_type")
+    let h = e.header
+    pktspan.u16_be_at(buf, h, h.len - 2)
 
 // Whether a value in that field is an ethertype rather than a length.
 //
@@ -281,7 +361,7 @@ pub fn length_or_type(buf: Bytes, e: PktEthernet) -> Result<Int, PktError>
 //     println("${pktether.is_ethertype(38)}")
 // ```
 pub fn is_ethertype(value: Int) -> Bool
-    todo("packet-nv.pktether.is_ethertype")
+    value >= 1536
 
 // The ethertype at the end of the tag chain — what the payload is.
 //
@@ -307,7 +387,14 @@ pub fn is_ethertype(value: Int) -> Bool
 //         Err(x) => println(x.message())
 // ```
 pub fn ethertype(buf: Bytes, e: PktEthernet) -> Result<Int, PktError>
-    todo("packet-nv.pktether.ethertype")
+    let h = e.header
+    match pktspan.u16_be_at(buf, h, h.len - 2)
+        Ok(v)  =>
+            if is_ethertype(v)
+                Ok(v)
+            else
+                Err(PktBadLength("length_or_type", v))
+        Err(x) => Err(x)
 
 // The name of an ethertype: `"ipv4"`, `"arp"`, `"ipv6"`, `"vlan"`,
 // `"qinq"`, `"lldp"`, `"mpls-unicast"`.
@@ -322,7 +409,15 @@ pub fn ethertype(buf: Bytes, e: PktEthernet) -> Result<Int, PktError>
 //     println(pktether.ethertype_name(0x0806))
 // ```
 pub fn ethertype_name(value: Int) -> Str
-    todo("packet-nv.pktether.ethertype_name")
+    match value
+        0x800  => "ipv4"
+        0x806  => "arp"
+        0x86dd => "ipv6"
+        0x8100 => "vlan"
+        0x88a8 => "qinq"
+        0x88cc => "lldp"
+        0x8847 => "mpls-unicast"
+        _      => "0x" + hex_text(value)
 
 // The frame's payload: everything after the ethertype.
 //
@@ -341,7 +436,7 @@ pub fn ethertype_name(value: Int) -> Str
 //         Err(x) => println(x.message())
 // ```
 pub fn payload(e: PktEthernet) -> PktSpan
-    todo("packet-nv.pktether.payload")
+    e.payload
 
 // How many VLAN tags the frame carries: 0, 1 or 2.
 //
@@ -357,7 +452,7 @@ pub fn payload(e: PktEthernet) -> PktSpan
 //         Err(x) => println(x.message())
 // ```
 pub fn tag_count(e: PktEthernet) -> Int
-    todo("packet-nv.pktether.tag_count")
+    e.tag_count
 
 // The VLAN tag at `index`, counting from the outermost.
 //
@@ -382,7 +477,10 @@ pub fn tag_count(e: PktEthernet) -> Int
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan(buf: Bytes, e: PktEthernet, index: Int) -> Result<PktVlan, PktError>
-    todo("packet-nv.pktether.vlan")
+    if index < 0 or index >= e.tag_count
+        return Err(PktNoSuchLayer("vlan", "ethernet"))
+    let f = e.frame
+    Ok(PktVlan { span: pktspan.span(f.off + 12 + index * 4, 4) })
 
 // A tag's tag protocol identifier: 0x8100 for 802.1Q, 0x88A8 for the
 // outer tag of an 802.1ad stack.
@@ -408,7 +506,7 @@ pub fn vlan(buf: Bytes, e: PktEthernet, index: Int) -> Result<PktVlan, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan_tpid(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
-    todo("packet-nv.pktether.vlan_tpid")
+    pktspan.u16_be_at(buf, v.span, 0)
 
 // A tag's VLAN identifier: the low twelve bits of the tag control
 // information, 0 to 4095.
@@ -435,7 +533,9 @@ pub fn vlan_tpid(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan_id(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
-    todo("packet-nv.pktether.vlan_id")
+    match pktspan.u16_be_at(buf, v.span, 2)
+        Ok(tci) => Ok(tci % 4096)
+        Err(x)  => Err(x)
 
 // A tag's priority code point: the top three bits, 0 to 7 (IEEE
 // 802.1p).
@@ -458,7 +558,9 @@ pub fn vlan_id(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan_priority(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
-    todo("packet-nv.pktether.vlan_priority")
+    match pktspan.u16_be_at(buf, v.span, 2)
+        Ok(tci) => Ok(tci / 8192)
+        Err(x)  => Err(x)
 
 // A tag's drop-eligible indicator: the bit between the priority and
 // the identifier.
@@ -486,7 +588,9 @@ pub fn vlan_priority(buf: Bytes, v: PktVlan) -> Result<Int, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan_drop_eligible(buf: Bytes, v: PktVlan) -> Result<Bool, PktError>
-    todo("packet-nv.pktether.vlan_drop_eligible")
+    match pktspan.u16_be_at(buf, v.span, 2)
+        Ok(tci) => Ok(tci / 4096 % 2 == 1)
+        Err(x)  => Err(x)
 
 // A parsed tag as a value, for re-emitting it.
 //
@@ -512,7 +616,19 @@ pub fn vlan_drop_eligible(buf: Bytes, v: PktVlan) -> Result<Bool, PktError>
 //         Err(x) => println(x.message())
 // ```
 pub fn vlan_tag_of(buf: Bytes, v: PktVlan) -> Result<PktVlanTag, PktError>
-    todo("packet-nv.pktether.vlan_tag_of")
+    let s = v.span
+    match pktspan.u16_be_at(buf, s, 0)
+        Ok(tpid) =>
+            match pktspan.u16_be_at(buf, s, 2)
+                Ok(tci) =>
+                    Ok(PktVlanTag { tpid: tpid,
+                                    priority: tci / 8192,
+                                    drop_eligible: tci / 4096 % 2 == 1,
+                                    id: tci % 4096 })
+                Err(x)  =>
+                    Err(x)
+        Err(x)   =>
+            Err(x)
 
 // A VLAN tag to build with.
 //
@@ -533,7 +649,14 @@ pub fn vlan_tag_of(buf: Bytes, v: PktVlan) -> Result<PktVlanTag, PktError>
 // ```
 pub fn vlan_tag(tpid: Int, priority: Int, drop_eligible: Bool,
                 id: Int) -> Result<PktVlanTag, PktError>
-    todo("packet-nv.pktether.vlan_tag")
+    if tpid < 0 or tpid > 0xFFFF
+        return Err(PktFieldOutOfRange("vlan_tpid", tpid, 0xFFFF))
+    if priority < 0 or priority > 7
+        return Err(PktFieldOutOfRange("vlan_priority", priority, 7))
+    if id < 0 or id > 4094
+        return Err(PktFieldOutOfRange("vlan_id", id, 4094))
+    Ok(PktVlanTag { tpid: tpid, priority: priority,
+                    drop_eligible: drop_eligible, id: id })
 
 // Build an untagged Ethernet II frame.
 //
@@ -554,7 +677,19 @@ pub fn vlan_tag(tpid: Int, priority: Int, drop_eligible: Bool,
 // ```
 pub fn build(destination: Bytes, source: Bytes, ethertype: Int,
              payload: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pktether.build")
+    if bytes.len(destination) != 6
+        return Err(PktBadLength("destination", bytes.len(destination)))
+    if bytes.len(source) != 6
+        return Err(PktBadLength("source", bytes.len(source)))
+    if ethertype < 0 or ethertype > 0xFFFF
+        return Err(PktFieldOutOfRange("ethertype", ethertype, 0xFFFF))
+    let n = bytes.len(payload)
+    var out = bytes.zeros(14 + n)
+    bytes.copy_into(out, 0, destination, 0, 6)
+    bytes.copy_into(out, 6, source, 0, 6)
+    bytes.set_u16_be(out, 12, ethertype)
+    bytes.copy_into(out, 14, payload, 0, n)
+    Ok(out)
 
 // Build a frame with VLAN tags in front of the ethertype.
 //
@@ -577,4 +712,27 @@ pub fn build(destination: Bytes, source: Bytes, ethertype: Int,
 // ```
 pub fn build_tagged(destination: Bytes, source: Bytes, tags: [PktVlanTag], ethertype: Int,
                     payload: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pktether.build_tagged")
+    let n = list.len(tags)
+    if n > 2
+        return Err(PktFieldOutOfRange("tags", n, 2))
+    if bytes.len(destination) != 6
+        return Err(PktBadLength("destination", bytes.len(destination)))
+    if bytes.len(source) != 6
+        return Err(PktBadLength("source", bytes.len(source)))
+    if ethertype < 0 or ethertype > 0xFFFF
+        return Err(PktFieldOutOfRange("ethertype", ethertype, 0xFFFF))
+    var out = bytes.zeros(14 + n * 4 + bytes.len(payload))
+    bytes.copy_into(out, 0, destination, 0, 6)
+    bytes.copy_into(out, 6, source, 0, 6)
+    for i in 0..n
+        let t = list.get(tags, i)
+        let dei = if t.drop_eligible
+            4096
+        else
+            0
+        bytes.set_u16_be(out, 12 + i * 4, t.tpid)
+        bytes.set_u16_be(out, 14 + i * 4,
+                         t.priority * 8192 + dei + t.id)
+    bytes.set_u16_be(out, 12 + n * 4, ethertype)
+    bytes.copy_into(out, 14 + n * 4, payload, 0, bytes.len(payload))
+    Ok(out)

@@ -1,10 +1,8 @@
 // pktspan_tests.nv — the span rules, which every other module rests on.
 //
-// RED ON PURPOSE, like every suite here: each assertion reaches `not
-// implemented: packet-nv.pktspan.<fn>`.  What is asserted is that a
-// span is a view and not a copy, that narrowing is what keeps Ethernet
-// padding out of a payload, and that the one allocating call is the
-// one named `bytes_of`.
+// What is asserted is that a span is a view and not a copy, that
+// narrowing is what keeps Ethernet padding out of a payload, and that
+// the one allocating call is the one named `bytes_of`.
 
 use std.test
 use std.bytes

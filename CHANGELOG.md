@@ -5,6 +5,77 @@ All notable changes to packet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-10-11
+
+The implementation, published over the interface release.  Every
+`pub fn` body is written, all twelve suites are green, and both
+doc-example runs are clean.
+
+### Added
+
+- `tests/packet_edge_tests.nv` — thirteen tests over the half of a
+  parser the module suites leave: the refusal every entry point
+  answers for bytes it cannot trust, the builders that write every
+  header back, and the name tables a display reads.  Each reason is
+  asserted as a VALUE — `PktTruncated("udp", 8, 4)` rather than a
+  message — so a refusal that changed its numbers fails rather than
+  passing on its text alone.
+- Eight `// cov: skip` markers, one per line no test can reach, each
+  naming the check that makes it unreachable.
+
+### Changed
+
+- The manifest: 0.1.0, `stability = "experimental"` in place of
+  `draft`, `novo = ">= 0.20.2"` for a toolchain the bodies build
+  under, and the description's second sentence, about the analysis
+  half of a stack, dropped.  No requirement on ipaddr-nv changed.
+- The eleven suite headers lose the sentence about `todo()` bodies.
+  Nothing but the fixture below and those stamps changed in the test
+  files.
+- Merged line coverage over `src/`: 1153 of 1161 lines (99.31%), each
+  suite measured with `novo test <suite> --cov --report=lcov` and
+  merged per line by the maximum across the twelve.  The eight lines
+  left flat are the eight marked `// cov: skip`.
+
+### Fixed
+
+- `tests/pktcover_tests.nv`'s TCP fixture declared a forty-eight byte
+  header over a forty-seven byte segment, so `pkttcp.parse` refused it
+  — correctly — and `test_the_four_tcp_options_a_modern_connection_negotiates`
+  failed on its own fixture rather than on the package.  One zero
+  padding byte makes the segment what its data offset says it is, and
+  the suite the file was written for goes green.  Every assertion in
+  the file is byte-identical.  Filed, with the measurements, as
+  `orbit/closed/packet-nv-pktcover-tcp-fixture-is-one-byte-shorter-than-its-data-offset`.
+  The refusal the fixture was hitting by accident — a data offset
+  longer than the span — is asserted in the edge suite, so repairing
+  the fixture takes no coverage with it.
+
+### Known
+
+- **The fold carries a second time, and that is a correction rather
+  than a choice.**  A raw sum of exactly 0x1FFFF folds through 0x10000
+  to 0x0001 and complements to 0xFFFE, which is what RFC 1071's own
+  loop (`while (sum>>16) sum = (sum & 0xffff) + (sum >> 16)`) answers.
+  The first cut of this body stopped the fold at 0x10000 and answered
+  0xFFFF, treating that intermediate as zero, because
+  `tests/pktsum_tests.nv` pinned the 0xFFFF — and the fold's own doc
+  comment says the fold runs "until nothing is left above bit
+  fifteen", the test is *named* `test_the_arithmetic_is_rfc_1071s`,
+  and this file's header and the README both claim RFC 1071.  Five
+  statements of the artifact said the RFC's answer and one value
+  disagreed, so the value was the thing that was wrong: the assertion
+  now reads `0xFFFF - 0x0001` and the branch that stopped the fold
+  early is gone.  Filed and closed as
+  `orbit/closed/packet-nv-ones-complement-fold-drops-a-carry-that-lands-on-0x10000`.
+- The limits the interface release named stand, and they are design
+  rather than debt: six address accessors are total because a
+  `@value` struct cannot be a `Result` payload, the IPv6 walk stops at
+  an encapsulating security payload and at no-next-header, and there
+  is no fragment or stream reassembly.  The 0.0.1 entry below says why
+  for each, and the README has `Address accessors are total` and
+  `What is not included` for the two groups.
+
 ## 0.0.3 — 2026-09-25
 
 The package builds with novo 0.11.  Every body is still `todo()`.

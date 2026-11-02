@@ -61,6 +61,79 @@
 // an empty datagram.  `parse` refuses it and `parse_offloaded` accepts
 // it, the same split `pktipv4` makes for the same reason.
 
+use ip
+use pkterror
+use pktproto
+use pktspan
+use pktsum
+
+// The one read of the fixed header, with the payload-length rule a
+// parameter: `parse` refuses a zero length and `parse_offloaded` takes
+// it as a datagram whose length the caller's span already knows.
+fn read_header(buf: Bytes, at: PktSpan, offloaded: Bool) -> Result<PktIpv6, PktError>
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    if at.len < 40
+        return Err(PktTruncated("ipv6", 40, at.len))
+    let first = pktspan.u8_at(buf, at, 0)!
+    let version = first / 16
+    if version != 6
+        return Err(PktBadVersion(6, version))
+    let claimed = pktspan.u16_be_at(buf, at, 4)!
+    if claimed == 0 and not offloaded
+        return Err(PktBadLength("payload_length", 0))
+    var limit = claimed
+    if offloaded and claimed == 0
+        limit = at.len - 40
+    if 40 + limit > at.len
+        return Err(PktTruncated("ipv6", 40 + limit, at.len))
+    let head = pktspan.span(at.off, 40)
+    let body = pktspan.span(at.off + 40, limit)
+    Ok(PktIpv6 { header: head, payload: body })
+
+// The bytes an extension header occupies, by whichever of the three
+// length rules governs it.  Most count eight-octet units past the first
+// eight, the fragment header is fixed at eight whatever its reserved
+// byte says, and the authentication header counts four-octet units
+// minus two (RFC 4302 section 2.2).
+fn extension_bytes(kind: Int, len_byte: Int) -> Int
+    if kind == 44
+        return 8
+    if kind == 51
+        return (len_byte + 2) * 4
+    8 * len_byte + 8
+
+// The two values that end a chain without leaving an upper-layer
+// packet: 59 says nothing follows at all, and an encapsulating security
+// payload's contents cannot be read without the key.
+fn has_no_upper_layer(p: PktProtocol) -> Bool
+    match p
+        PktProtoIpv6NoNext => true
+        PktProtoEsp        => true
+        _                  => false
+
+// A typed extension-header reader answers only its own kind and names
+// what it found instead, so a caller that asked a fragment header for
+// its routing type is told which header it has.
+fn ext_reader(buf: Bytes, e: PktIpv6Ext, want: Int, name: Str) -> Result<Int, PktError>
+    if e.kind != want
+        return Err(PktNoSuchLayer(name, pktproto.protocol_name(pktproto.protocol_of(e.kind))))
+    Ok(e.kind)
+
+// The type byte of a TLV option, which is the first byte of its span.
+fn option_type_at(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
+    pktspan.u8_at(buf, o.span, 0)
+
+// The whole length of a TLV option: one byte for Pad1 alone, and for
+// every other kind the length byte plus the two bytes it does not
+// count.
+fn option_total_length(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
+    let kind = option_type_at(buf, o)!
+    if kind == 0
+        return Ok(1)
+    let data = pktspan.u8_at(buf, o.span, 1)!
+    Ok(data + 2)
+
 // An IPv6 header, as spans into the caller's buffer.
 //
 // The chain that may follow is not parsed by `parse`; `extensions` is
@@ -153,7 +226,7 @@ pub struct PktIpv6Option
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIpv6, PktError>
-    todo("packet-nv.pktipv6.parse")
+    read_header(buf, at, false)
 
 // Read an IPv6 fixed header, accepting a payload length of zero.
 //
@@ -174,7 +247,7 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIpv6, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_offloaded(buf: Bytes, at: PktSpan) -> Result<PktIpv6, PktError>
-    todo("packet-nv.pktipv6.parse_offloaded")
+    read_header(buf, at, true)
 
 // The version nibble, which `parse` has already checked is 6.
 //
@@ -193,7 +266,8 @@ pub fn parse_offloaded(buf: Bytes, at: PktSpan) -> Result<PktIpv6, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn version(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.version")
+    let first = pktspan.u8_at(buf, h.header, 0)!
+    Ok(first / 16)
 
 // The traffic class byte: the differentiated services code point and
 // the congestion notification bits together.
@@ -217,7 +291,9 @@ pub fn version(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn traffic_class(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.traffic_class")
+    let high = pktspan.u8_at(buf, h.header, 0)!
+    let low = pktspan.u8_at(buf, h.header, 1)!
+    Ok(high % 16 * 16 + low / 16)
 
 // The differentiated services code point: the top six bits of the
 // traffic class (RFC 2474 section 3).
@@ -237,7 +313,8 @@ pub fn traffic_class(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn dscp(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.dscp")
+    let tc = traffic_class(buf, h)!
+    Ok(tc / 4)
 
 // The explicit congestion notification bits: the low two bits of the
 // traffic class (RFC 3168 section 5).
@@ -257,7 +334,8 @@ pub fn dscp(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ecn(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.ecn")
+    let tc = traffic_class(buf, h)!
+    Ok(tc % 4)
 
 // The flow label: twenty bits identifying a stream of packets the
 // sender wants treated alike (RFC 6437).
@@ -282,7 +360,10 @@ pub fn ecn(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn flow_label(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.flow_label")
+    let b1 = pktspan.u8_at(buf, h.header, 1)!
+    let b2 = pktspan.u8_at(buf, h.header, 2)!
+    let b3 = pktspan.u8_at(buf, h.header, 3)!
+    Ok(b1 % 16 * 65536 + b2 * 256 + b3)
 
 // The payload length: everything after the forty-byte fixed header,
 // extension headers INCLUDED.
@@ -309,7 +390,7 @@ pub fn flow_label(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn payload_length(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.payload_length")
+    pktspan.u16_be_at(buf, h.header, 4)
 
 // The fixed header's next-header byte: what comes IMMEDIATELY after
 // the forty bytes.
@@ -335,7 +416,8 @@ pub fn payload_length(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn next_header(buf: Bytes, h: PktIpv6) -> Result<PktProtocol, PktError>
-    todo("packet-nv.pktipv6.next_header")
+    let value = pktspan.u8_at(buf, h.header, 6)!
+    Ok(pktproto.protocol_of(value))
 
 // The hop limit: IPv6's name for the time to live.
 //
@@ -357,7 +439,7 @@ pub fn next_header(buf: Bytes, h: PktIpv6) -> Result<PktProtocol, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn hop_limit(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.hop_limit")
+    pktspan.u8_at(buf, h.header, 7)
 
 // The source address.
 //
@@ -380,7 +462,8 @@ pub fn hop_limit(buf: Bytes, h: PktIpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn source(buf: Bytes, h: PktIpv6) -> Ipv6
-    todo("packet-nv.pktipv6.source")
+    let head = h.header
+    ip.ipv6_from_bytes(buf, head.off + 8)
 
 // The destination address.
 //
@@ -404,7 +487,8 @@ pub fn source(buf: Bytes, h: PktIpv6) -> Ipv6
 //         Err(e) => println(e.message())
 // ```
 pub fn destination(buf: Bytes, h: PktIpv6) -> Ipv6
-    todo("packet-nv.pktipv6.destination")
+    let head = h.header
+    ip.ipv6_from_bytes(buf, head.off + 24)
 
 // The sixteen bytes of the source address, as a span.
 //
@@ -420,7 +504,7 @@ pub fn destination(buf: Bytes, h: PktIpv6) -> Ipv6
 //         Err(e) => println(e.message())
 // ```
 pub fn source_span(h: PktIpv6) -> PktSpan
-    todo("packet-nv.pktipv6.source_span")
+    pktspan.span(h.header.off + 8, 16)
 
 // The sixteen bytes of the destination address, as a span.
 //
@@ -436,7 +520,7 @@ pub fn source_span(h: PktIpv6) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn destination_span(h: PktIpv6) -> PktSpan
-    todo("packet-nv.pktipv6.destination_span")
+    pktspan.span(h.header.off + 24, 16)
 
 // Everything after the fixed header, narrowed to the payload length.
 //
@@ -455,7 +539,7 @@ pub fn destination_span(h: PktIpv6) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn payload(h: PktIpv6) -> PktSpan
-    todo("packet-nv.pktipv6.payload")
+    h.payload
 
 // The largest number of extension headers a chain may have here.
 //
@@ -471,7 +555,10 @@ pub fn payload(h: PktIpv6) -> PktSpan
 //     println("${pktipv6.extension_limit()}")
 // ```
 pub fn extension_limit() -> Int
-    todo("packet-nv.pktipv6.extension_limit")
+    // Eight: more than the chain RFC 8200 section 4.1 recommends any
+    // sender use, and small enough that a hostile chain of empty
+    // destination-options headers costs a reader almost nothing.
+    8
 
 // Walk the extension-header chain.
 //
@@ -509,7 +596,37 @@ pub fn extension_limit() -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn extensions(buf: Bytes, h: PktIpv6) -> Result<[PktIpv6Ext], PktError>
-    todo("packet-nv.pktipv6.extensions")
+    let area = h.payload
+    let stop = area.off + area.len
+    let limit = extension_limit()
+    let first = next_header(buf, h)!
+    var kind = pktproto.protocol_number(first)
+    var off = area.off
+    var out: [PktIpv6Ext] = []
+    while pktproto.is_extension_header(pktproto.protocol_of(kind))
+        // An encapsulating security payload has no length a reader can
+        // find — its contents are ciphertext — so the chain stops here
+        // and the header is not one of the spans answered.
+        if kind == 50
+            return Ok(out)
+        let count = list.len(out)
+        if count >= limit
+            return Err(PktExtChainTooLong(count, limit))
+        let rest = pktspan.span(off, stop - off)
+        if rest.len < 2
+            return Err(PktTruncated("ipv6-ext", 2, rest.len))
+        let len_byte = pktspan.u8_at(buf, rest, 1)!
+        let total = extension_bytes(kind, len_byte)
+        if total < 8
+            // cov: skip — every extension length rule here counts at least eight bytes
+            return Err(PktBadLength("ext_length", total))
+        if total > rest.len
+            return Err(PktTruncated("ipv6-ext", total, rest.len))
+        list.push(out, PktIpv6Ext { span: pktspan.span(off, total), kind: kind })
+        let after = pktspan.span(off, total)
+        kind = pktspan.u8_at(buf, after, 0)!
+        off = off + total
+    Ok(out)
 
 // What the datagram actually carries, after the whole chain.
 //
@@ -539,7 +656,12 @@ pub fn extensions(buf: Bytes, h: PktIpv6) -> Result<[PktIpv6Ext], PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn upper_layer(buf: Bytes, h: PktIpv6) -> Result<PktProtocol, PktError>
-    todo("packet-nv.pktipv6.upper_layer")
+    let xs = extensions(buf, h)!
+    let n = list.len(xs)
+    if n == 0
+        return next_header(buf, h)
+    let last = list.get(xs, n - 1)
+    ext_next_header(buf, last)
 
 // Where the upper-layer packet starts, and how long it is.
 //
@@ -565,7 +687,16 @@ pub fn upper_layer(buf: Bytes, h: PktIpv6) -> Result<PktProtocol, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn upper_layer_span(buf: Bytes, h: PktIpv6) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktipv6.upper_layer_span")
+    let p = upper_layer(buf, h)!
+    if has_no_upper_layer(p)
+        return Err(PktNoSuchLayer("ipv6-upper-layer", pktproto.protocol_name(p)))
+    let xs = extensions(buf, h)!
+    let n = list.len(xs)
+    var off = payload(h).off
+    for i in 0..n
+        off = off + ext_length(list.get(xs, i))
+    let stop = pktspan.end(payload(h))
+    Ok(pktspan.span(off, stop - off))
 
 // What kind of extension header this is.
 //
@@ -589,7 +720,7 @@ pub fn upper_layer_span(buf: Bytes, h: PktIpv6) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ext_kind(e: PktIpv6Ext) -> PktProtocol
-    todo("packet-nv.pktipv6.ext_kind")
+    pktproto.protocol_of(e.kind)
 
 // This extension header's own next-header byte: what follows it.
 //
@@ -608,7 +739,8 @@ pub fn ext_kind(e: PktIpv6Ext) -> PktProtocol
 //         Err(e) => println(e.message())
 // ```
 pub fn ext_next_header(buf: Bytes, e: PktIpv6Ext) -> Result<PktProtocol, PktError>
-    todo("packet-nv.pktipv6.ext_next_header")
+    let value = pktspan.u8_at(buf, e.span, 0)!
+    Ok(pktproto.protocol_of(value))
 
 // The extension header's length in BYTES.
 //
@@ -631,7 +763,7 @@ pub fn ext_next_header(buf: Bytes, e: PktIpv6Ext) -> Result<PktProtocol, PktErro
 //         Err(e) => println(e.message())
 // ```
 pub fn ext_length(e: PktIpv6Ext) -> Int
-    todo("packet-nv.pktipv6.ext_length")
+    e.span.len
 
 // The extension header's data: everything after its next-header and
 // length bytes.
@@ -655,7 +787,7 @@ pub fn ext_length(e: PktIpv6Ext) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn ext_data_span(e: PktIpv6Ext) -> PktSpan
-    todo("packet-nv.pktipv6.ext_data_span")
+    pktspan.span(e.span.off + 2, e.span.len - 2)
 
 // Walk the TLV options of a hop-by-hop or destination-options header.
 //
@@ -682,7 +814,29 @@ pub fn ext_data_span(e: PktIpv6Ext) -> PktSpan
 //         Err(e) => println(e.message())
 // ```
 pub fn ext_options(buf: Bytes, e: PktIpv6Ext) -> Result<[PktIpv6Option], PktError>
-    todo("packet-nv.pktipv6.ext_options")
+    // Only the two headers RFC 8200 section 4.2 defines TLV options
+    // for: a fragment, routing or authentication header has its own
+    // layout and the walk would read its fields as options.
+    if e.kind != 0 and e.kind != 60
+        return Err(PktNoSuchLayer("ipv6-options", pktproto.protocol_name(pktproto.protocol_of(e.kind))))
+    let area = ext_data_span(e)
+    var out: [PktIpv6Option] = []
+    var off = 0
+    while off < area.len
+        let kind = pktspan.u8_at(buf, area, off)!
+        if kind == 0
+            list.push(out, PktIpv6Option { span: pktspan.span(area.off + off, 1) })
+            off = off + 1
+        else
+            if off + 2 > area.len
+                return Err(PktBadOption(kind, "the type byte is not followed by a length"))
+            let data = pktspan.u8_at(buf, area, off + 1)!
+            let total = data + 2
+            if off + total > area.len
+                return Err(PktBadOption(kind, "the option runs past the header"))
+            list.push(out, PktIpv6Option { span: pktspan.span(area.off + off, total) })
+            off = off + total
+    Ok(out)
 
 // The option's whole type byte, action bits and change bit and number
 // together.
@@ -702,7 +856,7 @@ pub fn ext_options(buf: Bytes, e: PktIpv6Ext) -> Result<[PktIpv6Option], PktErro
 //         Err(e) => println(e.message())
 // ```
 pub fn ipv6_option_type(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.ipv6_option_type")
+    option_type_at(buf, o)
 
 // What a receiver must do with an option it does not recognise: the
 // top two bits of the type byte (RFC 8200 section 4.2).
@@ -733,7 +887,8 @@ pub fn ipv6_option_type(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ipv6_option_action(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.ipv6_option_action")
+    let kind = option_type_at(buf, o)!
+    Ok(kind / 32)
 
 // The option's length in bytes, including its type and length bytes.
 //
@@ -754,7 +909,7 @@ pub fn ipv6_option_action(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ipv6_option_length(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.ipv6_option_length")
+    option_total_length(buf, o)
 
 // The option's data: everything after its type and length bytes.
 //
@@ -777,7 +932,13 @@ pub fn ipv6_option_length(buf: Bytes, o: PktIpv6Option) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn ipv6_option_data_span(buf: Bytes, o: PktIpv6Option) -> Result<PktSpan, PktError>
-    todo("packet-nv.pktipv6.ipv6_option_data_span")
+    let kind = option_type_at(buf, o)!
+    if kind == 0
+        return Ok(pktspan.span(o.span.off + 1, 0))
+    let total = option_total_length(buf, o)!
+    if total > o.span.len
+        return Err(PktBadOption(kind, "the option runs past the header"))
+    Ok(pktspan.span(o.span.off + 2, total - 2))
 
 // A fragment header's fragment offset, in BYTES.
 //
@@ -800,7 +961,9 @@ pub fn ipv6_option_data_span(buf: Bytes, o: PktIpv6Option) -> Result<PktSpan, Pk
 //         Err(e) => println(e.message())
 // ```
 pub fn fragment_offset(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.fragment_offset")
+    ext_reader(buf, e, 44, "ipv6-frag")!
+    let field = pktspan.u16_be_at(buf, e.span, 2)!
+    Ok(field / 8 * 8)
 
 // A fragment header's more-fragments flag.
 //
@@ -826,7 +989,9 @@ pub fn fragment_offset(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn fragment_more(buf: Bytes, e: PktIpv6Ext) -> Result<Bool, PktError>
-    todo("packet-nv.pktipv6.fragment_more")
+    ext_reader(buf, e, 44, "ipv6-frag")!
+    let field = pktspan.u16_be_at(buf, e.span, 2)!
+    Ok(field % 2 == 1)
 
 // A fragment header's identification: the thirty-two-bit number that
 // groups one datagram's fragments.
@@ -850,7 +1015,8 @@ pub fn fragment_more(buf: Bytes, e: PktIpv6Ext) -> Result<Bool, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn fragment_identification(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.fragment_identification")
+    ext_reader(buf, e, 44, "ipv6-frag")!
+    pktspan.u32_be_at(buf, e.span, 4)
 
 // A routing header's type (RFC 8200 section 4.4).
 //
@@ -875,7 +1041,8 @@ pub fn fragment_identification(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktErro
 //         Err(e) => println(e.message())
 // ```
 pub fn routing_type(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.routing_type")
+    ext_reader(buf, e, 43, "ipv6-route")!
+    pktspan.u8_at(buf, e.span, 2)
 
 // A routing header's segments-left count: how many hops of the route
 // remain.
@@ -900,7 +1067,8 @@ pub fn routing_type(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn routing_segments_left(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
-    todo("packet-nv.pktipv6.routing_segments_left")
+    ext_reader(buf, e, 43, "ipv6-route")!
+    pktspan.u8_at(buf, e.span, 3)
 
 // The pseudo-header for this datagram's transport checksum.
 //
@@ -928,7 +1096,11 @@ pub fn routing_segments_left(buf: Bytes, e: PktIpv6Ext) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn pseudo(buf: Bytes, h: PktIpv6) -> Result<PktPseudo, PktError>
-    todo("packet-nv.pktipv6.pseudo")
+    let p = upper_layer(buf, h)!
+    if has_no_upper_layer(p)
+        return Err(PktNoSuchLayer("pseudo-header", pktproto.protocol_name(p)))
+    let upper = upper_layer_span(buf, h)!
+    Ok(pktsum.pseudo_ipv6(source(buf, h), destination(buf, h), p, upper.len))
 
 // Build an IPv6 datagram with no extension headers.
 //
@@ -957,4 +1129,27 @@ pub fn pseudo(buf: Bytes, h: PktIpv6) -> Result<PktPseudo, PktError>
 // ```
 pub fn build(traffic_class: Int, flow_label: Int, next_header: PktProtocol, hop_limit: Int,
              source: Ipv6, destination: Ipv6, payload: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pktipv6.build")
+    if traffic_class < 0 or traffic_class > 255
+        return Err(PktFieldOutOfRange("traffic_class", traffic_class, 255))
+    if flow_label < 0 or flow_label > 1048575
+        return Err(PktFieldOutOfRange("flow_label", flow_label, 1048575))
+    if hop_limit < 0 or hop_limit > 255
+        return Err(PktFieldOutOfRange("hop_limit", hop_limit, 255))
+    let plen = bytes.len(payload)
+    if plen > 65535
+        return Err(PktBadLength("payload_length", plen))
+    var out = bytes.zeros(40 + plen)
+    // The traffic class straddles the first two bytes: its top nibble is
+    // the low nibble of the first, its bottom nibble the high nibble of
+    // the second, beside the flow label's top four bits.
+    out = bytes.set_u8(out, 0, 6 * 16 + traffic_class / 16)
+    out = bytes.set_u8(out, 1, traffic_class % 16 * 16 + flow_label / 65536)
+    out = bytes.set_u8(out, 2, flow_label / 256 % 256)
+    out = bytes.set_u8(out, 3, flow_label % 256)
+    out = bytes.set_u16_be(out, 4, plen)
+    out = bytes.set_u8(out, 6, pktproto.protocol_number(next_header))
+    out = bytes.set_u8(out, 7, hop_limit)
+    out = ip.ipv6_to_bytes(var out, 8, source)
+    out = ip.ipv6_to_bytes(var out, 24, destination)
+    out = bytes.copy_into(out, 40, payload, 0, plen)
+    Ok(out)

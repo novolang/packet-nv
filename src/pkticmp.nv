@@ -50,6 +50,54 @@
 // ICMP message's own addresses, and a tool that did not reverse them
 // attributes every error to the wrong direction of the wrong flow.
 
+use pkterror
+use pktspan
+use pktsum
+
+// Both protocols open with the same four bytes and the same four-byte
+// rest field, so both parsers require the same eight and differ only in
+// the layer their reason names.
+fn message_span(buf: Bytes, at: PktSpan, layer: Str) -> Result<PktSpan, PktError>
+    if not pktspan.fits(buf, at)
+        return Err(PktSpanOutOfRange(at.off, at.len, bytes.len(buf)))
+    if at.len < 8
+        return Err(PktTruncated(layer, 8, at.len))
+    Ok(at)
+
+// The two types whose rest field is an identifier and a sequence
+// number: RFC 792's echo request and echo reply.
+fn echo_type(type_number: Int) -> Bool
+    type_number == 0 or type_number == 8
+
+// The four-byte rest field, which is an identifier and a sequence
+// number on an echo and carries a maximum transmission unit, a gateway
+// or nothing at all on the other types.
+fn rest_field(buf: Bytes, s: PktSpan) -> Result<Int, PktError>
+    pktspan.u32_be_at(buf, s, 4)
+
+// The eight bytes after a message's header: the data of an echo and the
+// datagram that caused an error.
+fn body_span(s: PktSpan) -> PktSpan
+    pktspan.span(s.off + 8, s.len - 8)
+
+// The header both builders write, with the checksum field left zero so
+// that the builder which checksums sums the message as it stands.
+fn message_bytes(type_number: Int, code: Int, rest: Int, body: Bytes) -> Result<Bytes, PktError>
+    if type_number < 0 or type_number > 255
+        return Err(PktFieldOutOfRange("type", type_number, 255))
+    if code < 0 or code > 255
+        return Err(PktFieldOutOfRange("code", code, 255))
+    if rest < 0 or rest > 0xFFFFFFFF
+        return Err(PktFieldOutOfRange("rest", rest, 0xFFFFFFFF))
+    let blen = bytes.len(body)
+    var out = bytes.zeros(8 + blen)
+    out = bytes.set_u8(out, 0, type_number)
+    out = bytes.set_u8(out, 1, code)
+    out = bytes.set_u16_be(out, 2, 0)
+    out = bytes.set_u32_be(out, 4, rest)
+    out = bytes.copy_into(out, 8, body, 0, blen)
+    Ok(out)
+
 // An ICMP message for IPv4, as a span into the caller's buffer.
 //
 // ```novo
@@ -108,7 +156,8 @@ pub struct PktIcmpv6
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIcmp, PktError>
-    todo("packet-nv.pkticmp.parse")
+    let s = message_span(buf, at, "icmp")!
+    Ok(PktIcmp { span: s })
 
 // Read an ICMPv6 message out of a span.
 //
@@ -126,7 +175,8 @@ pub fn parse(buf: Bytes, at: PktSpan) -> Result<PktIcmp, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_v6(buf: Bytes, at: PktSpan) -> Result<PktIcmpv6, PktError>
-    todo("packet-nv.pkticmp.parse_v6")
+    let s = message_span(buf, at, "icmpv6")!
+    Ok(PktIcmpv6 { span: s })
 
 // The message type: 0 echo reply, 3 destination unreachable, 8 echo
 // request, 11 time exceeded.
@@ -146,7 +196,7 @@ pub fn parse_v6(buf: Bytes, at: PktSpan) -> Result<PktIcmpv6, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_type(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_type")
+    pktspan.u8_at(buf, m.span, 0)
 
 // The code: what the type means more precisely.
 //
@@ -171,7 +221,7 @@ pub fn icmp_type(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_code(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_code")
+    pktspan.u8_at(buf, m.span, 1)
 
 // The checksum as the message carries it.
 //
@@ -190,7 +240,7 @@ pub fn icmp_code(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_checksum(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_checksum")
+    pktspan.u16_be_at(buf, m.span, 2)
 
 // The four bytes after the checksum, whatever this type uses them for.
 //
@@ -216,7 +266,7 @@ pub fn icmp_checksum(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_rest(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_rest")
+    rest_field(buf, m.span)
 
 // An echo message's identifier: the top half of the rest field.
 //
@@ -238,7 +288,10 @@ pub fn icmp_rest(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_identifier(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_identifier")
+    let t = icmp_type(buf, m)!
+    if not echo_type(t)
+        return Err(PktNoSuchLayer("identifier", icmp_type_name(t)))
+    pktspan.u16_be_at(buf, m.span, 4)
 
 // An echo message's sequence number: the bottom half of the rest field.
 //
@@ -259,7 +312,10 @@ pub fn icmp_identifier(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_sequence(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmp_sequence")
+    let t = icmp_type(buf, m)!
+    if not echo_type(t)
+        return Err(PktNoSuchLayer("sequence", icmp_type_name(t)))
+    pktspan.u16_be_at(buf, m.span, 6)
 
 // Everything after the eight-byte header.
 //
@@ -281,7 +337,7 @@ pub fn icmp_sequence(buf: Bytes, m: PktIcmp) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_payload_span(buf: Bytes, m: PktIcmp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pkticmp.icmp_payload_span")
+    Ok(body_span(m.span))
 
 // Whether this type is an error message.
 //
@@ -298,7 +354,13 @@ pub fn icmp_payload_span(buf: Bytes, m: PktIcmp) -> Result<PktSpan, PktError>
 //     println("${pkticmp.icmp_is_error(8)}")
 // ```
 pub fn icmp_is_error(type_number: Int) -> Bool
-    todo("packet-nv.pkticmp.icmp_is_error")
+    match type_number
+        3  => true
+        4  => true
+        5  => true
+        11 => true
+        12 => true
+        _  => false
 
 // The type's name: `"echo-reply"`, `"destination-unreachable"`,
 // `"redirect"`, `"echo-request"`, `"time-exceeded"`, or the number.
@@ -310,7 +372,13 @@ pub fn icmp_is_error(type_number: Int) -> Bool
 //     println(pkticmp.icmp_type_name(11))
 // ```
 pub fn icmp_type_name(type_number: Int) -> Str
-    todo("packet-nv.pkticmp.icmp_type_name")
+    match type_number
+        0  => "echo-reply"
+        3  => "destination-unreachable"
+        5  => "redirect"
+        8  => "echo-request"
+        11 => "time-exceeded"
+        _  => "${type_number}"
 
 // The datagram that caused an error, as a span.
 //
@@ -340,7 +408,33 @@ pub fn icmp_type_name(type_number: Int) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn icmp_embedded_span(buf: Bytes, m: PktIcmp) -> Result<PktSpan, PktError>
-    todo("packet-nv.pkticmp.icmp_embedded_span")
+    let t = icmp_type(buf, m)!
+    if not icmp_is_error(t)
+        return Err(PktNoSuchLayer("embedded-datagram", icmp_type_name(t)))
+    Ok(body_span(m.span))
+
+// The raw one's-complement sum of a span with the two-byte checksum
+// field left out, so that the field counts as the zero it was when the
+// sender computed it.  The field sits `at` bytes into the span and the
+// sum runs either side of it; a span that does not reach the field is
+// summed whole.
+fn raw_sum_around_field(buf: Bytes, s: PktSpan, at: Int) -> Result<Int, PktError>
+    if s.len < at + 2
+        return pktsum.ones_complement_sum(buf, s)
+    let before = pktsum.ones_complement_sum(buf, pktspan.span(s.off, at))!
+    let after = pktsum.ones_complement_sum(buf, pktspan.span(s.off + at + 2,
+                                                             s.len - at - 2))!
+    Ok(before + after)
+
+// The checksum over the pseudo-header and the covered bytes, on the
+// same terms.  ICMPv6's checksum covers one and ICMP for IPv4's does
+// not, which is the whole difference between the two verifiers.
+fn checksum_around_field(buf: Bytes, covered: PktSpan, p: PktPseudo,
+                         at: Int) -> Result<Int, PktError>
+    let head = p.header
+    let a = pktsum.ones_complement_sum(head, pktspan.whole(head))!
+    let b = raw_sum_around_field(buf, covered, at)!
+    Ok(pktsum.ones_complement_fold(a + b))
 
 // Verify an ICMP for IPv4 checksum.
 //
@@ -366,7 +460,10 @@ pub fn icmp_embedded_span(buf: Bytes, m: PktIcmp) -> Result<PktSpan, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn verify_checksum(buf: Bytes, m: PktIcmp) -> Result<PktChecksum, PktError>
-    todo("packet-nv.pkticmp.verify_checksum")
+    let carried = icmp_checksum(buf, m)!
+    let raw = raw_sum_around_field(buf, m.span, 2)!
+    let computed = pktsum.ones_complement_fold(raw)
+    Ok(pktsum.compare(computed, carried))
 
 // Build an ICMP message for IPv4.
 //
@@ -387,7 +484,10 @@ pub fn verify_checksum(buf: Bytes, m: PktIcmp) -> Result<PktChecksum, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn build(type_number: Int, code: Int, rest: Int, body: Bytes) -> Result<Bytes, PktError>
-    todo("packet-nv.pkticmp.build")
+    var out = message_bytes(type_number, code, rest, body)!
+    let sum = pktsum.checksum_of(out, pktspan.whole(out))!
+    out = bytes.set_u16_be(out, 2, sum)
+    Ok(out)
 
 // An ICMPv6 message's type: 1 destination unreachable, 3 time
 // exceeded, 128 echo request, 129 echo reply, 135 neighbour
@@ -412,7 +512,7 @@ pub fn build(type_number: Int, code: Int, rest: Int, body: Bytes) -> Result<Byte
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_type(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmpv6_type")
+    pktspan.u8_at(buf, m.span, 0)
 
 // An ICMPv6 message's code.
 //
@@ -436,7 +536,7 @@ pub fn icmpv6_type(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_code(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmpv6_code")
+    pktspan.u8_at(buf, m.span, 1)
 
 // An ICMPv6 message's checksum as it carries it.
 //
@@ -455,7 +555,7 @@ pub fn icmpv6_code(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_checksum(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmpv6_checksum")
+    pktspan.u16_be_at(buf, m.span, 2)
 
 // The four bytes after an ICMPv6 checksum, whatever this type uses them
 // for.
@@ -479,7 +579,7 @@ pub fn icmpv6_checksum(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_rest(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
-    todo("packet-nv.pkticmp.icmpv6_rest")
+    rest_field(buf, m.span)
 
 // Everything after an ICMPv6 message's eight-byte header.
 //
@@ -498,7 +598,7 @@ pub fn icmpv6_rest(buf: Bytes, m: PktIcmpv6) -> Result<Int, PktError>
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_payload_span(buf: Bytes, m: PktIcmpv6) -> Result<PktSpan, PktError>
-    todo("packet-nv.pkticmp.icmpv6_payload_span")
+    Ok(body_span(m.span))
 
 // Whether an ICMPv6 type is an error message.
 //
@@ -516,7 +616,7 @@ pub fn icmpv6_payload_span(buf: Bytes, m: PktIcmpv6) -> Result<PktSpan, PktError
 //     println("${pkticmp.icmpv6_is_error(128)}")
 // ```
 pub fn icmpv6_is_error(type_number: Int) -> Bool
-    todo("packet-nv.pkticmp.icmpv6_is_error")
+    type_number < 128
 
 // An ICMPv6 type's name: `"destination-unreachable"`,
 // `"packet-too-big"`, `"time-exceeded"`, `"echo-request"`,
@@ -530,7 +630,16 @@ pub fn icmpv6_is_error(type_number: Int) -> Bool
 //     println(pkticmp.icmpv6_type_name(135))
 // ```
 pub fn icmpv6_type_name(type_number: Int) -> Str
-    todo("packet-nv.pkticmp.icmpv6_type_name")
+    match type_number
+        1   => "destination-unreachable"
+        2   => "packet-too-big"
+        3   => "time-exceeded"
+        128 => "echo-request"
+        129 => "echo-reply"
+        134 => "router-advertisement"
+        135 => "neighbour-solicitation"
+        136 => "neighbour-advertisement"
+        _   => "${type_number}"
 
 // The datagram that caused an ICMPv6 error, as a span.
 //
@@ -558,7 +667,10 @@ pub fn icmpv6_type_name(type_number: Int) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn icmpv6_embedded_span(buf: Bytes, m: PktIcmpv6) -> Result<PktSpan, PktError>
-    todo("packet-nv.pkticmp.icmpv6_embedded_span")
+    let t = icmpv6_type(buf, m)!
+    if not icmpv6_is_error(t)
+        return Err(PktNoSuchLayer("embedded-datagram", icmpv6_type_name(t)))
+    Ok(body_span(m.span))
 
 // Verify an ICMPv6 checksum.
 //
@@ -588,7 +700,14 @@ pub fn icmpv6_embedded_span(buf: Bytes, m: PktIcmpv6) -> Result<PktSpan, PktErro
 //         Err(e) => println(e.message())
 // ```
 pub fn verify_checksum_v6(buf: Bytes, m: PktIcmpv6, p: PktPseudo) -> Result<PktChecksum, PktError>
-    todo("packet-nv.pkticmp.verify_checksum_v6")
+    let carried = icmpv6_checksum(buf, m)!
+    // The checksum covers the length the pseudo-header declares, which
+    // for a faithful sender is the message and nothing behind it.
+    let covered = pktspan.span(m.span.off, pktsum.pseudo_length(p))
+    if not pktspan.fits(buf, covered)
+        return Ok(pktsum.unverifiable("the message is not all present"))
+    let computed = checksum_around_field(buf, covered, p, 2)!
+    Ok(pktsum.compare(computed, carried))
 
 // Build an ICMPv6 message.
 //
@@ -613,4 +732,7 @@ pub fn verify_checksum_v6(buf: Bytes, m: PktIcmpv6, p: PktPseudo) -> Result<PktC
 // ```
 pub fn build_v6(type_number: Int, code: Int, rest: Int, body: Bytes,
                 p: PktPseudo) -> Result<Bytes, PktError>
-    todo("packet-nv.pkticmp.build_v6")
+    var out = message_bytes(type_number, code, rest, body)!
+    let sum = pktsum.checksum_with_pseudo(out, pktspan.whole(out), p)!
+    out = bytes.set_u16_be(out, 2, sum)
+    Ok(out)

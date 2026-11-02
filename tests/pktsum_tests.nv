@@ -1,9 +1,9 @@
 // pktsum_tests.nv — four answers rather than two, and the two places a
 // checksum rule differs by version.
 //
-// RED ON PURPOSE.  What is asserted is that a zero UDP checksum over
-// IPv4 is not a failure, that `not is_valid` does not mean corrupt, and
-// that a computed zero is transmitted as 0xFFFF.
+// What is asserted is that a zero UDP checksum over IPv4 is not a
+// failure, that `not is_valid` does not mean corrupt, and that a
+// computed zero is transmitted as 0xFFFF.
 
 use std.test
 use std.bytes
@@ -73,7 +73,7 @@ fn test_a_computed_zero_is_written_as_ffff_for_udp_and_only_udp() [io]
 @test
 fn test_the_arithmetic_is_rfc_1071s() [io]
     test.case("folding adds the carries back in and complements")
-    test.assert(pktsum.ones_complement_fold(0x1FFFF) == 0xFFFF - 0x0000)
+    test.assert(pktsum.ones_complement_fold(0x1FFFF) == 0xFFFF - 0x0001)
 
     test.case("a sum over a zero buffer is zero")
     let z = bytes.zeros(20)

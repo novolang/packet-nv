@@ -1,0 +1,1214 @@
+// packet_edge_tests.nv — the refusals and the build side.
+//
+// The eleven module suites assert what a header means.  What they leave
+// is the other half of a parser: the refusal every entry point answers
+// for bytes it cannot trust, the builders that write those headers back,
+// and the name tables a display reads.  Every assertion here names the
+// reason as a VALUE rather than as a message, so a refusal that changed
+// its numbers fails rather than passing on the text alone.
+
+use std.test
+use std.bytes
+use ip
+use pktspan
+use pkterror
+use pktproto
+use pktsum
+use pktether
+use pktarp
+use pktipv4
+use pktipv6
+use pkticmp
+use pkttcp
+use pktudp
+
+// The reason a reader refused.  A call that answers instead fails the
+// test rather than folding into whatever value the assertion wanted.
+fn refused<T>(r: Result<T, PktError>) -> PktError
+    match r
+        Ok(_)  =>
+            test.fail("a refusal was expected")
+            PktTruncated("nothing", 0, 0)
+        Err(e) => e
+
+// The message a reason carries, for the one test that asserts on the
+// text a log would show.
+fn reason_text(e: PktError) -> Str
+    let m = e.message()
+    m
+
+// 02:00:00:00:00:01: the address every frame and every ARP packet in
+// this suite is sent from.
+fn mac() -> Bytes
+    bytes.from_byte_list([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])
+
+// An IPv4 header whose option area is exactly the bytes given and which
+// carries no payload, so the option walk is the only thing to read.
+fn ipv4_with_options(options: Bytes) -> Bytes
+    let head = pktipv4.build(PktProtoUdp, ip.ipv4(10, 0, 0, 1),
+                             ip.ipv4(10, 0, 0, 2), 64, 1, false, options,
+                             bytes.zeros(0))!
+    head
+
+// An IPv6 datagram whose next-header field and payload are the two
+// arguments: forty bytes of fixed header with a hop limit of 64.
+fn ipv6_with(next_header: PktProtocol, payload: Bytes) -> Bytes
+    let datagram = pktipv6.build(0, 0, next_header, 64, ip.ipv6_zero(),
+                                 ip.ipv6_zero(), payload)!
+    datagram
+
+// A TCP segment whose option area is exactly the bytes given, with no
+// payload and a checksum over a pseudo-header of the right length.
+fn tcp_with_options(options: Bytes) -> Bytes
+    let p = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2),
+                               PktProtoTcp, 20 + bytes.len(options))
+    let seg = pkttcp.build(1234, 80, 1000, 0, 0x02, 65535, options,
+                           bytes.zeros(0), p)!
+    seg
+
+// The options a segment's option area walks to, for a test that wants to
+// read one of them without repeating the parse.
+fn walked(seg: Bytes) -> [PktTcpOption]
+    match pkttcp.parse(seg, pktspan.whole(seg))
+        Ok(t)  =>
+            let os = pkttcp.options(seg, t)!
+            os
+        Err(e) =>
+            test.fail(e.message())
+            []
+
+@test
+fn test_every_reason_carries_its_numbers_in_a_message_and_a_label() [io]
+    // Both tables are total.  The message is what a person reads and the
+    // label is what a time series holds.
+    test.case("truncation names the layer and both lengths")
+    test.assert(reason_text(PktTruncated("udp", 8, 4)) == "udp: header needs 8 bytes and 4 are present")
+    test.assert(pkterror.code(PktTruncated("udp", 8, 4)) == "truncated")
+
+    test.case("a length field names itself and what it said")
+    test.assert(reason_text(PktBadLength("udp_length", 7)) == "udp_length: length 7 does not measure this header")
+    test.assert(pkterror.code(PktBadLength("udp_length", 7)) == "bad_length")
+
+    test.case("a version says which was wanted and which was found")
+    test.assert(reason_text(PktBadVersion(6, 4)) == "version: 6 expected and 4 present")
+    test.assert(pkterror.code(PktBadVersion(6, 4)) == "bad_version")
+
+    test.case("an option names its kind and why the walk stopped")
+    test.assert(reason_text(PktBadOption(8, "the option runs past the header")) == "option 8: the option runs past the header")
+    test.assert(pkterror.code(PktBadOption(8, "the option runs past the header")) == "bad_option")
+
+    test.case("an ARP shape names both length bytes")
+    test.assert(reason_text(PktBadArpShape(6, 16)) == "arp: address lengths 6 and 16 name no address this package reads")
+    test.assert(pkterror.code(PktBadArpShape(6, 16)) == "bad_arp_shape")
+
+    test.case("a chain that hit its bound says how far it got")
+    test.assert(reason_text(PktExtChainTooLong(8, 8)) == "ipv6: 8 extension headers, and the walk stops at 8")
+    test.assert(pkterror.code(PktExtChainTooLong(8, 8)) == "ext_chain_too_long")
+
+    test.case("a span mistake names the span and the buffer it was read against")
+    test.assert(reason_text(PktSpanOutOfRange(0, 64, 40)) == "span 0 length 64: the buffer holds 40 bytes")
+    test.assert(pkterror.code(PktSpanOutOfRange(0, 64, 40)) == "span_out_of_range")
+
+    test.case("a layer asked for that the packet does not carry")
+    test.assert(reason_text(PktNoSuchLayer("tcp", "udp")) == "tcp: not present, the packet carries udp")
+    test.assert(pkterror.code(PktNoSuchLayer("tcp", "udp")) == "no_such_layer")
+
+    test.case("a checksum says what was computed and what was carried")
+    test.assert(reason_text(PktBadChecksum(4, 0)) == "checksum: 4 computed and 0 carried")
+    test.assert(pkterror.code(PktBadChecksum(4, 0)) == "bad_checksum")
+
+    test.case("and a builder value past its field says what the field holds")
+    test.assert(reason_text(PktFieldOutOfRange("vlan_id", 4096, 4094)) == "vlan_id: value 4096 is above the maximum 4094")
+    test.assert(pkterror.code(PktFieldOutOfRange("vlan_id", 4096, 4094)) == "field_out_of_range")
+
+@test
+fn test_a_protocol_number_its_name_and_its_number_again() [io]
+    // A display reads one table and a builder writes the other, so the
+    // two have to be inverses of each other at every arm.
+    test.case("the twelve numbers this package has an arm for")
+    test.assert(protocol_is(0, "hopopt"))
+    test.assert(protocol_is(1, "icmp"))
+    test.assert(protocol_is(6, "tcp"))
+    test.assert(protocol_is(17, "udp"))
+    test.assert(protocol_is(41, "ipv6"))
+    test.assert(protocol_is(43, "ipv6-route"))
+    test.assert(protocol_is(44, "ipv6-frag"))
+    test.assert(protocol_is(50, "esp"))
+    test.assert(protocol_is(51, "ah"))
+    test.assert(protocol_is(58, "icmpv6"))
+    test.assert(protocol_is(59, "ipv6-nonxt"))
+    test.assert(protocol_is(60, "ipv6-opts"))
+
+    test.case("and every other number answers itself rather than nothing")
+    test.assert(protocol_is(89, "89"))
+    test.assert_eq(pktproto.protocol_number(PktProtoOther(255)), 255)
+    test.assert_eq(pktproto.protocol_number(PktProtoOther(-1)), -1)
+
+// Whether a protocol number, its name and its number again all agree.
+fn protocol_is(n: Int, name: Str) -> Bool
+    let p = pktproto.protocol_of(n)
+    pktproto.protocol_name(p) == name and pktproto.protocol_number(p) == n
+
+@test
+fn test_a_span_the_buffer_cannot_hold_is_refused_before_any_read() [io]
+    // The one mistake a span-based parse can catch nowhere else: a span
+    // cut from one buffer and read against a different one.
+    test.case("a sub-span running past its parent")
+    let ten = pktspan.span(0, 10)
+    test.assert_eq(refused(pktspan.sub(ten, 8, 5)), PktSpanOutOfRange(8, 5, 10))
+
+    test.case("a byte read at the end of a span, and a span past the buffer")
+    let buf10 = bytes.zeros(10)
+    let buf4 = bytes.zeros(4)
+    test.assert_eq(refused(pktspan.u8_at(buf10, pktspan.span(0, 10), 10)), PktSpanOutOfRange(10, 1, 10))
+    test.assert_eq(refused(pktspan.u16_be_at(buf4, pktspan.span(0, 6), 0)), PktSpanOutOfRange(0, 6, 4))
+
+    test.case("a sixteen-bit read with one byte left in the span")
+    test.assert_eq(refused(pktspan.u16_be_at(buf10, pktspan.span(0, 10), 9)), PktSpanOutOfRange(9, 2, 10))
+
+    test.case("and a thirty-two-bit read, on both terms")
+    test.assert_eq(refused(pktspan.u32_be_at(buf4, pktspan.span(0, 6), 0)), PktSpanOutOfRange(0, 6, 4))
+    test.assert_eq(refused(pktspan.u32_be_at(buf10, pktspan.span(0, 10), 7)), PktSpanOutOfRange(7, 4, 10))
+
+@test
+fn test_the_sum_over_an_odd_span_and_the_four_verdicts() [io]
+    // An IPv4 option area of three bytes and an ICMP body of odd length
+    // both end on a byte that counts as the high half of a word.
+    test.case("a trailing odd byte is the high half of a word")
+    let odd = bytes.from_byte_list([0x00, 0x01, 0x02])
+    match pktsum.ones_complement_sum(odd, pktspan.whole(odd))
+        Ok(v)  => test.assert_eq(v, 0x0201)
+        Err(e) => test.fail(e.message())
+
+    test.case("and a span the buffer cannot hold is refused before the walk")
+    test.assert_eq(refused(pktsum.ones_complement_sum(bytes.zeros(2), pktspan.span(0, 8))),
+        PktSpanOutOfRange(0, 8, 2))
+
+    test.case("the four reasons a checksum reader can answer")
+    test.assert(pktsum.checksum_reason(PktChecksumValid) == "ok")
+    test.assert(pktsum.checksum_reason(PktChecksumWrong(0x1234, 0x5678)) == "wrong: computed 0x1234, carried 0x5678")
+    test.assert(pktsum.checksum_reason(PktChecksumAbsent) == "not computed by the sender")
+    test.assert(pktsum.checksum_reason(PktChecksumUnverifiable("snapshot length")) == "unverifiable: snapshot length")
+
+    test.case("and the four labels, which carry nothing a packet chose")
+    test.assert(pktsum.checksum_code(PktChecksumValid) == "valid")
+    test.assert(pktsum.checksum_code(PktChecksumWrong(1, 2)) == "wrong")
+    test.assert(pktsum.checksum_code(PktChecksumAbsent) == "absent")
+    test.assert(pktsum.checksum_code(PktChecksumUnverifiable("offload")) == "unverifiable")
+
+@test
+fn test_the_udp_builders_and_a_datagram_that_runs_off_its_buffer() [io]
+    let p = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoUdp, 12)
+
+    test.case("a port that does not fit sixteen bits is refused rather than truncated")
+    test.assert_eq(refused(pktudp.build(65536, 53, bytes.zeros(4), p)),
+        PktFieldOutOfRange("source_port", 65536, 65535))
+    test.assert_eq(refused(pktudp.build_ipv4_without_checksum(53, -1, bytes.zeros(4))),
+        PktFieldOutOfRange("destination_port", -1, 65535))
+
+    test.case("and a payload that makes the length field overflow")
+    test.assert_eq(refused(pktudp.build_ipv4_without_checksum(1, 2, bytes.zeros(65528))),
+        PktBadLength("udp_length", 65536))
+
+    test.case("a span the buffer cannot hold, and one shorter than the header")
+    test.assert_eq(refused(pktudp.parse(bytes.zeros(4), pktspan.span(0, 8))), PktSpanOutOfRange(0, 8, 4))
+    let four = bytes.zeros(4)
+    test.assert_eq(refused(pktudp.parse(four, pktspan.whole(four))), PktTruncated("udp", 8, 4))
+
+    test.case("a length field longer than the datagram carrying it")
+    let short = bytes.from_byte_list([0x00, 0x35, 0x00, 0x35, 0x00, 0x14, 0x00, 0x00])
+    test.assert_eq(refused(pktudp.parse(short, pktspan.whole(short))), PktTruncated("udp", 20, 8))
+
+    test.case("a checksum that covers more bytes than the buffer holds says so rather than guessing")
+    let d = bytes.from_byte_list([0x04, 0xD2, 0x00, 0x35, 0x00, 0x08, 0x12, 0x34])
+    let far = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoUdp, 100)
+    match pktudp.parse(d, pktspan.whole(d))
+        Ok(u)  =>
+            match pktudp.verify_checksum(d, u, far)
+                Ok(PktChecksumUnverifiable(w)) => test.assert(w == "the datagram is not all present")
+                Ok(_)                          => test.fail("a hundred-byte span is not in an eight-byte buffer")
+                Err(e)                         => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a datagram the builder checksummed verifies, over IPv4 and over IPv6")
+    match pktudp.build(1234, 53, bytes.from_byte_list([0xDE, 0xAD, 0xBE, 0xEF]), p)
+        Ok(built) =>
+            match pktudp.parse(built, pktspan.whole(built))
+                Ok(u)  =>
+                    match pktudp.verify_checksum(built, u, p)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the builder writes the checksum it computed")
+                        Err(e)               => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)    => test.fail(e.message())
+
+    let p6 = pktsum.pseudo_ipv6(ip.ipv6_zero(), ip.ipv6_zero(), PktProtoUdp, 12)
+    match pktudp.build(1234, 53, bytes.from_byte_list([0xDE, 0xAD, 0xBE, 0xEF]), p6)
+        Ok(built) =>
+            match pktudp.parse(built, pktspan.whole(built))
+                Ok(u)  =>
+                    match pktudp.verify_checksum(built, u, p6)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the checksum a builder wrote is the one it computes")
+                        Err(e)               => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)    => test.fail(e.message())
+
+    test.case("and a pseudo-header shorter than the header sums what it declares rather than refusing")
+    let stunted = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoUdp, 4)
+    match pktudp.parse(d, pktspan.whole(d))
+        Ok(u)  =>
+            match pktudp.verify_checksum(d, u, stunted)
+                Ok(c)  => test.assert(not pktsum.is_valid(c))
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_icmp_builders_the_type_tables_and_the_v6_checksum() [io]
+    test.case("a code and a rest field that do not fit their fields")
+    test.assert_eq(refused(pkticmp.build(300, 0, 0, bytes.zeros(0))), PktFieldOutOfRange("type", 300, 255))
+    test.assert_eq(refused(pkticmp.build(8, 256, 0, bytes.zeros(0))), PktFieldOutOfRange("code", 256, 255))
+    let p8 = pktsum.pseudo_ipv6(ip.ipv6_zero(), ip.ipv6_zero(), PktProtoIcmpv6, 8)
+    test.assert_eq(refused(pkticmp.build_v6(8, 0, 0x100000000, bytes.zeros(0), p8)),
+        PktFieldOutOfRange("rest", 4294967296, 4294967295))
+
+    test.case("a span the buffer cannot hold, and one shorter than the header")
+    test.assert_eq(refused(pkticmp.parse(bytes.zeros(4), pktspan.span(0, 8))), PktSpanOutOfRange(0, 8, 4))
+    let four = bytes.zeros(4)
+    test.assert_eq(refused(pkticmp.parse(four, pktspan.whole(four))), PktTruncated("icmp", 8, 4))
+    test.assert_eq(refused(pkticmp.parse_v6(four, pktspan.whole(four))), PktTruncated("icmpv6", 8, 4))
+
+    test.case("an identifier and a sequence number, which only an echo carries")
+    let body = bytes.zeros(8)
+    match pkticmp.build(3, 0, 0, body)
+        Ok(msg) =>
+            match pkticmp.parse(msg, pktspan.whole(msg))
+                Ok(m)  =>
+                    test.assert_eq(refused(pkticmp.icmp_identifier(msg, m)),
+                        PktNoSuchLayer("identifier", "destination-unreachable"))
+                    test.assert_eq(refused(pkticmp.icmp_sequence(msg, m)),
+                        PktNoSuchLayer("sequence", "destination-unreachable"))
+                    test.case("and an error type embeds the datagram that caused it")
+                    match pkticmp.icmp_embedded_span(msg, m)
+                        Ok(s)  => test.assert_eq(s.len, 8)
+                        Err(e) => test.fail(e.message())
+                    test.case("and its checksum verifies over the message alone, with no pseudo-header")
+                    match pkticmp.verify_checksum(msg, m)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the builder writes the checksum it computed")
+                        Err(e)               => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("a type that is not an error carries a payload and no embedded datagram")
+    match pkticmp.build(0, 0, 0x00010001, body)
+        Ok(reply) =>
+            match pkticmp.parse(reply, pktspan.whole(reply))
+                Ok(m)  =>
+                    test.assert_eq(refused(pkticmp.icmp_embedded_span(reply, m)),
+                        PktNoSuchLayer("embedded-datagram", "echo-reply"))
+                    match pkticmp.icmp_identifier(reply, m)
+                        Ok(id) => test.assert_eq(id, 1)
+                        Err(e) => test.fail(e.message())
+                    match pkticmp.icmp_rest(reply, m)
+                        Ok(v)  => test.assert_eq(v, 0x00010001)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)    => test.fail(e.message())
+
+    test.case("the five ICMP types that are errors and the rest that are not")
+    test.assert(pkticmp.icmp_is_error(3))
+    test.assert(pkticmp.icmp_is_error(4))
+    test.assert(pkticmp.icmp_is_error(5))
+    test.assert(pkticmp.icmp_is_error(11))
+    test.assert(pkticmp.icmp_is_error(12))
+    test.assert(not pkticmp.icmp_is_error(8))
+
+    test.case("and the names, which a display reads instead of the numbers")
+    test.assert(pkticmp.icmp_type_name(0) == "echo-reply")
+    test.assert(pkticmp.icmp_type_name(3) == "destination-unreachable")
+    test.assert(pkticmp.icmp_type_name(5) == "redirect")
+    test.assert(pkticmp.icmp_type_name(8) == "echo-request")
+    test.assert(pkticmp.icmp_type_name(11) == "time-exceeded")
+    test.assert(pkticmp.icmp_type_name(42) == "42")
+
+    test.assert(pkticmp.icmpv6_type_name(1) == "destination-unreachable")
+    test.assert(pkticmp.icmpv6_type_name(2) == "packet-too-big")
+    test.assert(pkticmp.icmpv6_type_name(3) == "time-exceeded")
+    test.assert(pkticmp.icmpv6_type_name(128) == "echo-request")
+    test.assert(pkticmp.icmpv6_type_name(129) == "echo-reply")
+    test.assert(pkticmp.icmpv6_type_name(134) == "router-advertisement")
+    test.assert(pkticmp.icmpv6_type_name(135) == "neighbour-solicitation")
+    test.assert(pkticmp.icmpv6_type_name(136) == "neighbour-advertisement")
+    test.assert(pkticmp.icmpv6_type_name(4) == "4")
+
+    test.case("an ICMPv6 error message embeds its datagram and verifies over a pseudo-header")
+    let p8 = pktsum.pseudo_ipv6(ip.ipv6_zero(), ip.ipv6_zero(), PktProtoIcmpv6, 8)
+    match pkticmp.build_v6(1, 0, 0, bytes.zeros(4), p8)
+        Ok(m6) =>
+            match pkticmp.parse_v6(m6, pktspan.whole(m6))
+                Ok(m)  =>
+                    match pkticmp.verify_checksum_v6(m6, m, p8)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the builder writes the checksum it computed")
+                        Err(e)               => test.fail(e.message())
+                    match pkticmp.icmpv6_embedded_span(m6, m)
+                        Ok(s)  => test.assert_eq(s.len, 4)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("and one that does not reach as far as its pseudo-header says is unverifiable")
+    let far = pktsum.pseudo_ipv6(ip.ipv6_zero(), ip.ipv6_zero(), PktProtoIcmpv6, 64)
+    match pkticmp.build_v6(128, 0, 1, bytes.zeros(0), far)
+        Ok(m6) =>
+            match pkticmp.parse_v6(m6, pktspan.whole(m6))
+                Ok(m)  =>
+                    match pkticmp.verify_checksum_v6(m6, m, far)
+                        Ok(PktChecksumUnverifiable(w)) => test.assert(w == "the message is not all present")
+                        Ok(_)                          => test.fail("a sixty-four-byte span is not in an eight-byte buffer")
+                        Err(e)                         => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("and one shorter than the header sums what it covers rather than refusing")
+    let stub = pktsum.pseudo_ipv6(ip.ipv6_zero(), ip.ipv6_zero(), PktProtoIcmpv6, 3)
+    match pkticmp.build_v6(128, 0, 1, bytes.zeros(0), p8)
+        Ok(m6) =>
+            match pkticmp.parse_v6(m6, pktspan.whole(m6))
+                Ok(m)  =>
+                    match pkticmp.verify_checksum_v6(m6, m, stub)
+                        Ok(PktChecksumValid) => test.fail("three covered bytes are not the message's checksum")
+                        Ok(_)                => test.assert(true)
+                        Err(e)               => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_ethernet_frame_builds_reads_and_refuses() [io]
+    let dst = mac()
+    let payload = bytes.from_byte_list([0xDE, 0xAD, 0xBE, 0xEF])
+
+    test.case("a frame built and read back, with its ethertype at the end of the chain")
+    match pktether.build(dst, dst, 0x0806, payload)
+        Ok(frame) =>
+            test.assert_eq(bytes.len(frame), 18)
+            match pktether.parse(frame, pktspan.whole(frame))
+                Ok(e)  =>
+                    match pktether.ethertype(frame, e)
+                        Ok(v)  => test.assert_eq(v, 0x0806)
+                        Err(x) => test.fail(x.message())
+                    test.case("and an untagged frame has no tag to index")
+                    test.assert_eq(refused(pktether.vlan(frame, e, 0)), PktNoSuchLayer("vlan", "ethernet"))
+                    test.case("and its ethertype is read against the buffer it is handed")
+                    let short_frame = bytes.zeros(12)
+                    test.assert_eq(refused(pktether.ethertype(short_frame, e)), PktSpanOutOfRange(0, 14, 12))
+                Err(x) => test.fail(x.message())
+        Err(e)    => test.fail(e.message())
+
+    test.case("a length where an ethertype belongs is refused rather than answered")
+    match pktether.build(dst, dst, 1400, payload)
+        Ok(frame) =>
+            match pktether.parse(frame, pktspan.whole(frame))
+                Ok(e)  => test.assert_eq(refused(pktether.ethertype(frame, e)), PktBadLength("length_or_type", 1400))
+                Err(x) => test.fail(x.message())
+        Err(e)    => test.fail(e.message())
+
+    test.case("a span that runs past the buffer, and a frame shorter than its header")
+    let four = bytes.zeros(4)
+    test.assert_eq(refused(pktether.parse(four, pktspan.span(0, 14))), PktSpanOutOfRange(0, 14, 4))
+    let thirteen = bytes.zeros(13)
+    test.assert_eq(refused(pktether.parse(thirteen, pktspan.whole(thirteen))), PktTruncated("ethernet", 14, 13))
+
+    test.case("a builder that will not truncate an address or an ethertype into a field")
+    test.assert_eq(refused(pktether.build(mac(), bytes.zeros(5), 0x0800, payload)), PktBadLength("source", 5))
+    test.assert_eq(refused(pktether.build(mac(), mac(), 0x10000, payload)),
+        PktFieldOutOfRange("ethertype", 65536, 65535))
+
+    test.case("the ethertype names, and a number with no name at all")
+    test.assert(pktether.ethertype_name(0x0800) == "ipv4")
+    test.assert(pktether.ethertype_name(0x0806) == "arp")
+    test.assert(pktether.ethertype_name(0x86DD) == "ipv6")
+    test.assert(pktether.ethertype_name(0x8100) == "vlan")
+    test.assert(pktether.ethertype_name(0x88A8) == "qinq")
+    test.assert(pktether.ethertype_name(0x88CC) == "lldp")
+    test.assert(pktether.ethertype_name(0x8847) == "mpls-unicast")
+    test.assert(pktether.ethertype_name(0x1234) == "0x1234")
+    test.assert(pktether.ethertype_name(0) == "0x0")
+
+@test
+fn test_the_ethernet_address_readers_and_a_tag_stack() [io]
+    let multicast = bytes.from_byte_list([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01])
+    let broadcast = bytes.from_byte_list([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    let zeros6 = bytes.zeros(6)
+    let four = bytes.zeros(4)
+
+    test.case("the multicast bit is the low bit of the first byte")
+    match pktether.is_multicast(multicast, pktspan.whole(multicast))
+        Ok(v)  => test.assert(v)
+        Err(e) => test.fail(e.message())
+    match pktether.is_multicast(zeros6, pktspan.whole(zeros6))
+        Ok(v)  => test.assert(not v)
+        Err(e) => test.fail(e.message())
+    test.assert_eq(refused(pktether.is_multicast(four, pktspan.span(0, 6))), PktSpanOutOfRange(0, 6, 4))
+
+    test.case("a broadcast address is six bytes of FF, and a zero address is not one")
+    match pktether.is_broadcast(broadcast, pktspan.whole(broadcast))
+        Ok(v)  => test.assert(v)
+        Err(e) => test.fail(e.message())
+    match pktether.is_broadcast(zeros6, pktspan.whole(zeros6))
+        Ok(v)  => test.assert(not v)
+        Err(e) => test.fail(e.message())
+    test.assert_eq(refused(pktether.is_broadcast(four, pktspan.span(0, 6))), PktSpanOutOfRange(0, 6, 4))
+
+    test.case("an address in text form, or a span the buffer cannot hold")
+    match pktether.address_text(multicast, pktspan.whole(multicast))
+        Ok(s)  => test.assert(s == "01:00:5e:00:00:01")
+        Err(e) => test.fail(e.message())
+    test.assert_eq(refused(pktether.address_text(four, pktspan.span(0, 6))), PktSpanOutOfRange(0, 6, 4))
+
+    test.case("a tag built, framed, read back field by field")
+    match pktether.vlan_tag(0x8100, 3, false, 100)
+        Ok(t)  =>
+            test.case("and the three fields a tag refuses")
+            test.assert_eq(refused(pktether.vlan_tag(0x10000, 0, false, 1)),
+                PktFieldOutOfRange("vlan_tpid", 65536, 65535))
+            test.assert_eq(refused(pktether.vlan_tag(0x8100, 8, false, 1)),
+                PktFieldOutOfRange("vlan_priority", 8, 7))
+            test.assert_eq(refused(pktether.vlan_tag(0x8100, 0, false, 4095)),
+                PktFieldOutOfRange("vlan_id", 4095, 4094))
+
+            match pktether.build_tagged(mac(), mac(), [t], 0x0806, bytes.zeros(4))
+                Ok(tagged) =>
+                    test.assert_eq(bytes.len(tagged), 22)
+                    match pktether.parse(tagged, pktspan.whole(tagged))
+                        Ok(e)  =>
+                            test.assert_eq(pktether.tag_count(e), 1)
+                            match pktether.vlan(tagged, e, 0)
+                                Ok(v)  =>
+                                    match pktether.vlan_tpid(tagged, v)
+                                        Ok(x)  => test.assert_eq(x, 0x8100)
+                                        Err(x) => test.fail(x.message())
+                                    match pktether.vlan_id(tagged, v)
+                                        Ok(x)  => test.assert_eq(x, 100)
+                                        Err(x) => test.fail(x.message())
+                                    match pktether.vlan_priority(tagged, v)
+                                        Ok(x)  => test.assert_eq(x, 3)
+                                        Err(x) => test.fail(x.message())
+                                    match pktether.vlan_drop_eligible(tagged, v)
+                                        Ok(x)  => test.assert(not x)
+                                        Err(x) => test.fail(x.message())
+                                    match pktether.vlan_tag_of(tagged, v)
+                                        Ok(g)  => test.assert_eq(g.id, 100)
+                                        Err(x) => test.fail(x.message())
+
+                                    test.case("and the same tag read against a buffer that does not hold it")
+                                    let short = bytes.zeros(15)
+                                    test.assert_eq(refused(pktether.vlan_id(short, v)),
+                                        PktSpanOutOfRange(12, 4, 15))
+                                    test.assert_eq(refused(pktether.vlan_priority(short, v)),
+                                        PktSpanOutOfRange(12, 4, 15))
+                                    test.assert_eq(refused(pktether.vlan_drop_eligible(short, v)),
+                                        PktSpanOutOfRange(12, 4, 15))
+                                    test.assert_eq(refused(pktether.vlan_tag_of(short, v)),
+                                        PktSpanOutOfRange(12, 4, 15))
+
+                                Err(x) => test.fail(x.message())
+
+                        Err(x) => test.fail(x.message())
+
+                Err(e)     => test.fail(e.message())
+
+        Err(e) => test.fail(e.message())
+
+    test.case("a tag span shorter than a tag, which no parse produces")
+    let one_tag = bytes.from_byte_list([0x81, 0x00, 0x00, 0x64])
+    let narrow = PktVlan { span: pktspan.span(0, 3) }
+    test.assert_eq(refused(pktether.vlan_tag_of(one_tag, narrow)), PktSpanOutOfRange(2, 2, 4))
+
+    test.case("and a drop-eligible tag, which sets the bit above the identifier")
+    match pktether.vlan_tag(0x8100, 5, true, 200)
+        Ok(dei) =>
+            match pktether.build_tagged(mac(), mac(), [dei], 0x0800, bytes.zeros(0))
+                Ok(frame) =>
+                    match pktether.parse(frame, pktspan.whole(frame))
+                        Ok(e)  =>
+                            match pktether.vlan(frame, e, 0)
+                                Ok(v)  =>
+                                    match pktether.vlan_drop_eligible(frame, v)
+                                        Ok(x)  => test.assert(x)
+                                        Err(x) => test.fail(x.message())
+                                    match pktether.vlan_tag_of(frame, v)
+                                        Ok(g)  => test.assert(g.drop_eligible and g.priority == 5 and g.id == 200)
+                                        Err(x) => test.fail(x.message())
+                                Err(x) => test.fail(x.message())
+                        Err(x) => test.fail(x.message())
+                Err(e)    => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("a tag stack this package will not build, and an empty one it will")
+    match pktether.vlan_tag(0x8100, 0, false, 1)
+        Ok(t1) =>
+            match pktether.vlan_tag(0x88A8, 0, false, 2)
+                Ok(t2) =>
+                    test.assert_eq(refused(pktether.build_tagged(mac(), mac(), [t1, t2, t1], 0x0800, bytes.zeros(0))),
+                        PktFieldOutOfRange("tags", 3, 2))
+                    test.assert_eq(refused(pktether.build_tagged(bytes.zeros(5), mac(), [t1], 0x0800, bytes.zeros(0))),
+                        PktBadLength("destination", 5))
+                    test.assert_eq(refused(pktether.build_tagged(mac(), bytes.zeros(5), [t1], 0x0800, bytes.zeros(0))),
+                        PktBadLength("source", 5))
+                    test.assert_eq(refused(pktether.build_tagged(mac(), mac(), [t1], 0x10000, bytes.zeros(0))),
+                        PktFieldOutOfRange("ethertype", 65536, 65535))
+                    match pktether.build_tagged(mac(), mac(), [], 0x0806, bytes.zeros(4))
+                        Ok(frame) => test.assert_eq(bytes.len(frame), 18)
+                        Err(e)    => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_arp_builders_and_the_shapes_that_name_no_ipv4_address() [io]
+    let four = bytes.zeros(4)
+    let seven = bytes.zeros(7)
+
+    test.case("a span the buffer cannot hold, and one shorter than eight bytes")
+    test.assert_eq(refused(pktarp.parse(four, pktspan.span(0, 8))), PktSpanOutOfRange(0, 8, 4))
+    test.assert_eq(refused(pktarp.parse(seven, pktspan.whole(seven))), PktTruncated("arp", 8, 7))
+
+    test.case("and one whose two length bytes ask for more than it carries")
+    var overlong = bytes.zeros(28)
+    overlong = bytes.set_u16_be(overlong, 0, 1)
+    overlong = bytes.set_u16_be(overlong, 2, 0x0800)
+    overlong = bytes.set_u8(overlong, 4, 6)
+    overlong = bytes.set_u8(overlong, 5, 16)
+    test.assert_eq(refused(pktarp.parse(overlong, pktspan.whole(overlong))), PktTruncated("arp", 52, 28))
+
+    test.case("a packet built and read back")
+    match pktarp.build(PktArpRequest, mac(), ip.ipv4(10, 0, 0, 1), bytes.zeros(6), ip.ipv4(10, 0, 0, 2))
+        Ok(pkt) =>
+            test.assert_eq(bytes.len(pkt), 28)
+            match pktarp.parse(pkt, pktspan.whole(pkt))
+                Ok(a)  =>
+                    match pktarp.operation(pkt, a)
+                        Ok(PktArpRequest) => test.assert(true)
+                        Ok(_)             => test.fail("the builder writes the operation it was given")
+                        Err(e)            => test.fail(e.message())
+                    test.case("an operation read against a buffer that does not hold the packet")
+                    let tiny = bytes.zeros(10)
+                    test.assert_eq(refused(pktarp.operation(tiny, a)), PktSpanOutOfRange(0, 28, 10))
+                    test.case("and the two predicates say the same rather than answering a shape")
+                    test.assert_eq(refused(pktarp.is_probe(tiny, a)), PktSpanOutOfRange(0, 28, 10))
+                    test.assert_eq(refused(pktarp.is_gratuitous(tiny, a)), PktSpanOutOfRange(0, 28, 10))
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("the other two operation arms, a reply and a number with no name")
+    match pktarp.build(PktArpReply, mac(), ip.ipv4(10, 0, 0, 1), bytes.zeros(6), ip.ipv4(10, 0, 0, 2))
+        Ok(pkt) =>
+            match pktarp.parse(pkt, pktspan.whole(pkt))
+                Ok(a)  =>
+                    match pktarp.operation(pkt, a)
+                        Ok(PktArpReply) => test.assert(true)
+                        Ok(_)           => test.fail("operation 2 is a reply")
+                        Err(e)          => test.fail(e.message())
+                    test.case("and a reply is not a probe")
+                    match pktarp.is_probe(pkt, a)
+                        Ok(v)  => test.assert(not v)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    var unknown = bytes.zeros(28)
+    match pktarp.build(PktArpRequest, mac(), ip.ipv4(10, 0, 0, 1), bytes.zeros(6), ip.ipv4(10, 0, 0, 2))
+        Ok(pkt) =>
+            unknown = bytes.clone(pkt)
+        Err(e)  => test.fail(e.message())
+    unknown = bytes.set_u16_be(unknown, 6, 8)
+    match pktarp.parse(unknown, pktspan.whole(unknown))
+        Ok(a)  =>
+            match pktarp.operation(unknown, a)
+                Ok(PktArpOther(8)) => test.assert(true)
+                Ok(_)              => test.fail("operation 8 is neither request nor reply")
+                Err(e)             => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("the operation names and the numbers behind them")
+    test.assert(pktarp.operation_name(PktArpRequest) == "request")
+    test.assert(pktarp.operation_name(PktArpReply) == "reply")
+    test.assert(pktarp.operation_name(PktArpOther(8)) == "8")
+    test.assert_eq(pktarp.operation_code(PktArpReply), 2)
+    test.assert_eq(pktarp.operation_code(PktArpOther(8)), 8)
+
+    test.case("a packet whose protocol type is not IPv4 names no address this package reads")
+    var not_ipv4 = bytes.zeros(28)
+    match pktarp.build(PktArpRequest, mac(), ip.ipv4(10, 0, 0, 1), bytes.zeros(6), ip.ipv4(10, 0, 0, 2))
+        Ok(pkt) =>
+            not_ipv4 = bytes.clone(pkt)
+        Err(e)  => test.fail(e.message())
+    not_ipv4 = bytes.set_u16_be(not_ipv4, 2, 0x86DD)
+    match pktarp.parse(not_ipv4, pktspan.whole(not_ipv4))
+        Ok(a)  =>
+            test.assert_eq(refused(pktarp.sender_ipv4_span(not_ipv4, a)), PktBadArpShape(6, 4))
+            test.assert_eq(refused(pktarp.target_ipv4_span(not_ipv4, a)), PktBadArpShape(6, 4))
+            test.case("the value form answers the zero address where the span form refuses")
+            let sender = pktarp.sender_ipv4(not_ipv4, a)
+            let sender_n = sender.to_int()
+            let target = pktarp.target_ipv4(not_ipv4, a)
+            let target_n = target.to_int()
+            test.assert_eq(sender_n, 0)
+            test.assert_eq(target_n, 0)
+            test.case("and a probe and an announcement are refused too, because neither is readable")
+            test.assert_eq(refused(pktarp.is_gratuitous(not_ipv4, a)), PktBadArpShape(6, 4))
+            test.assert_eq(refused(pktarp.is_probe(not_ipv4, a)), PktBadArpShape(6, 4))
+        Err(e) => test.fail(e.message())
+
+    test.case("a builder that will not write an address that is not six bytes")
+    test.assert_eq(refused(pktarp.build(PktArpRequest, mac(), ip.ipv4(10, 0, 0, 1), bytes.zeros(5), ip.ipv4(10, 0, 0, 2))),
+                   PktBadLength("target_hardware", 5))
+
+@test
+fn test_the_ipv4_builder_the_option_walk_and_the_header_checks() [io]
+    test.case("the five refusals a header read answers for")
+    test.assert_eq(refused(pktipv4.parse(bytes.zeros(4), pktspan.span(0, 20))), PktSpanOutOfRange(0, 20, 4))
+    let nineteen = bytes.zeros(19)
+    test.assert_eq(refused(pktipv4.parse(nineteen, pktspan.whole(nineteen))), PktTruncated("ipv4", 20, 19))
+    let wrong_version = bytes.set_u8(bytes.zeros(20), 0, 0x65)
+    test.assert_eq(refused(pktipv4.parse(wrong_version, pktspan.whole(wrong_version))), PktBadVersion(4, 6))
+    let short_ihl = bytes.set_u8(bytes.zeros(20), 0, 0x42)
+    test.assert_eq(refused(pktipv4.parse(short_ihl, pktspan.whole(short_ihl))), PktBadLength("ihl", 2))
+    let long_ihl = bytes.set_u8(bytes.zeros(20), 0, 0x4F)
+    test.assert_eq(refused(pktipv4.parse(long_ihl, pktspan.whole(long_ihl))), PktTruncated("ipv4", 60, 20))
+    let short_total = bytes.set_u16_be(bytes.set_u8(bytes.zeros(20), 0, 0x45), 2, 16)
+    test.assert_eq(refused(pktipv4.parse(short_total, pktspan.whole(short_total))),
+        PktBadLength("total_length", 16))
+
+    test.case("a header built, then verified at parse")
+    match pktipv4.build(PktProtoUdp, ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2),
+                        64, 0x1234, true, bytes.zeros(4), bytes.from_byte_list([0xDE, 0xAD]))
+        Ok(d)  =>
+            test.assert_eq(bytes.len(d), 26)
+            match pktipv4.parse_verified(d, pktspan.whole(d))
+                Ok(h)  =>
+                    test.assert_eq(h.header.len, 24)
+                    match pktipv4.dont_fragment(d, h)
+                        Ok(v)  => test.assert(v)
+                        Err(e) => test.fail(e.message())
+                    test.case("the protocol field as a value rather than a number")
+                    match pktipv4.protocol(d, h)
+                        Ok(x)  => test.assert_eq(pktproto.protocol_number(x), 17)
+                        Err(e) => test.fail(e.message())
+                    test.case("and the pseudo-header takes the upper-layer length, not the datagram's")
+                    match pktipv4.pseudo(d, h)
+                        Ok(p)  => test.assert_eq(pktsum.pseudo_length(p), 2)
+                        Err(e) => test.fail(e.message())
+                    match pktipv4.verify_checksum(d, h)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the builder writes the checksum it computed")
+                        Err(e)               => test.fail(e.message())
+
+                    test.case("a header read against a buffer that does not hold it is unverifiable, not wrong")
+                    let small = bytes.zeros(20)
+                    match pktipv4.verify_checksum(small, h)
+                        Ok(PktChecksumUnverifiable(_)) => test.assert(true)
+                        Ok(_)                          => test.fail("a twenty-byte buffer does not hold a twenty-four-byte header")
+                        Err(e)                         => test.fail(e.message())
+                    test.assert_eq(refused(pktipv4.set_checksum(small, h)), PktSpanOutOfRange(0, 24, 20))
+
+                    test.case("and a header whose checksum field was zeroed is refused at parse_verified")
+                    var wrong = bytes.clone(d)
+                    wrong = bytes.set_u16_be(wrong, 10, 0)
+                    match pktipv4.parse_verified(wrong, pktspan.whole(wrong))
+                        Ok(_)                     => test.fail("a zeroed checksum field is not the header's checksum")
+                        Err(PktBadChecksum(_, _)) => test.assert(true)
+                        Err(e)                    => test.fail(e.message())
+
+                Err(e) => test.fail(e.message())
+
+        Err(e) => test.fail(e.message())
+
+    test.case("end of option list ends the walk before any option is read")
+    let eool = ipv4_with_options(bytes.from_byte_list([0, 0, 0, 0]))
+    match pktipv4.parse(eool, pktspan.whole(eool))
+        Ok(h)  =>
+            match pktipv4.options(eool, h)
+                Ok(os) => test.assert_eq(list.len(os), 0)
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a no-operation byte is one option, one byte long, with no data")
+    let nops = ipv4_with_options(bytes.from_byte_list([1, 0, 0, 0]))
+    match pktipv4.parse(nops, pktspan.whole(nops))
+        Ok(h)  =>
+            match pktipv4.options(nops, h)
+                Ok(os) =>
+                    test.assert_eq(list.len(os), 1)
+                    match list.first(os)
+                        Some(o) =>
+                            match pktipv4.option_kind(nops, o)
+                                Ok(k)  => test.assert_eq(k, 1)
+                                Err(e) => test.fail(e.message())
+                            match pktipv4.option_length(nops, o)
+                                Ok(n)  => test.assert_eq(n, 1)
+                                Err(e) => test.fail(e.message())
+                            match pktipv4.option_data_span(nops, o)
+                                Ok(s)  => test.assert_eq(s.len, 0)
+                                Err(e) => test.fail(e.message())
+                        None    => test.fail("the walk answers the byte that is there")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a walk that cannot advance, three ways")
+    let past = ipv4_with_options(bytes.from_byte_list([1, 1, 1, 7]))
+    match pktipv4.parse(past, pktspan.whole(past))
+        Ok(h)  => test.assert_eq(refused(pktipv4.options(past, h)),
+                                 PktBadOption(7, "the length byte is past the end of the option area"))
+        Err(e) => test.fail(e.message())
+
+    let still = ipv4_with_options(bytes.from_byte_list([1, 7, 0, 0]))
+    match pktipv4.parse(still, pktspan.whole(still))
+        Ok(h)  => test.assert_eq(refused(pktipv4.options(still, h)),
+                                 PktBadOption(7, "a length below two cannot advance the walk"))
+        Err(e) => test.fail(e.message())
+
+    let over = ipv4_with_options(bytes.from_byte_list([1, 7, 5, 0]))
+    match pktipv4.parse(over, pktspan.whole(over))
+        Ok(h)  => test.assert_eq(refused(pktipv4.options(over, h)),
+                                 PktBadOption(7, "the option runs past the end of the option area"))
+        Err(e) => test.fail(e.message())
+
+    test.case("the option names a filter compares against")
+    test.assert(pktipv4.option_name(0) == "eool")
+    test.assert(pktipv4.option_name(1) == "nop")
+    test.assert(pktipv4.option_name(3) == "lsrr")
+    test.assert(pktipv4.option_name(7) == "rr")
+    test.assert(pktipv4.option_name(9) == "ssrr")
+    test.assert(pktipv4.option_name(20) == "router-alert")
+    test.assert(pktipv4.option_name(68) == "timestamp")
+    test.assert(pktipv4.option_name(42) == "42")
+
+    test.case("an option area padded to whole thirty-two-bit words")
+    test.assert_eq(bytes.len(pktipv4.pad_options(bytes.zeros(6))), 8)
+    test.assert_eq(bytes.len(pktipv4.pad_options(bytes.zeros(4))), 4)
+    test.assert_eq(bytes.len(pktipv4.pad_options(bytes.zeros(0))), 0)
+
+    test.case("the builder's own refusals")
+    let opts = bytes.zeros(4)
+    let src = ip.ipv4(10, 0, 0, 1)
+    let dst = ip.ipv4(10, 0, 0, 2)
+    test.assert_eq(refused(pktipv4.build(PktProtoUdp, src, dst, 256, 0, false, opts, bytes.zeros(0))),
+                   PktFieldOutOfRange("ttl", 256, 255))
+    test.assert_eq(refused(pktipv4.build(PktProtoUdp, src, dst, 64, 65536, false, opts, bytes.zeros(0))),
+                   PktFieldOutOfRange("identification", 65536, 65535))
+    test.assert_eq(refused(pktipv4.build(PktProtoUdp, src, dst, 64, 0, false, bytes.zeros(44), bytes.zeros(0))),
+                   PktBadLength("options", 44))
+    test.assert_eq(refused(pktipv4.build(PktProtoUdp, src, dst, 64, 0, false, bytes.zeros(5), bytes.zeros(0))),
+                   PktBadLength("options", 5))
+    test.assert_eq(refused(pktipv4.build(PktProtoUdp, src, dst, 64, 0, false, opts, bytes.zeros(65520))),
+                   PktFieldOutOfRange("total_length", 65544, 65535))
+
+@test
+fn test_the_ipv6_builder_the_extension_chain_and_its_options() [io]
+    test.case("the four refusals a fixed-header read answers for")
+    test.assert_eq(refused(pktipv6.parse(bytes.zeros(4), pktspan.span(0, 40))), PktSpanOutOfRange(0, 40, 4))
+    let thirty_nine = bytes.zeros(39)
+    test.assert_eq(refused(pktipv6.parse(thirty_nine, pktspan.whole(thirty_nine))), PktTruncated("ipv6", 40, 39))
+    let version_four = bytes.set_u8(bytes.zeros(40), 0, 0x45)
+    test.assert_eq(refused(pktipv6.parse(version_four, pktspan.whole(version_four))), PktBadVersion(6, 4))
+    let short_payload = bytes.set_u16_be(bytes.set_u8(bytes.zeros(40), 0, 0x60), 4, 8)
+    test.assert_eq(refused(pktipv6.parse(short_payload, pktspan.whole(short_payload))),
+        PktTruncated("ipv6", 48, 40))
+
+    test.case("an authentication header measures four bytes at a time, less two")
+    let ah = bytes.from_byte_list([6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let with_ah = ipv6_with(PktProtoAh, ah)
+    match pktipv6.parse(with_ah, pktspan.whole(with_ah))
+        Ok(h)  =>
+            match pktipv6.extensions(with_ah, h)
+                Ok(xs) =>
+                    test.assert_eq(list.len(xs), 1)
+                    match list.first(xs)
+                        Some(e) =>
+                            test.assert_eq(pktipv6.ext_length(e), 12)
+                            match pktipv6.ext_next_header(with_ah, e)
+                                Ok(p)  => test.assert_eq(pktproto.protocol_number(p), 6)
+                                Err(x) => test.fail(x.message())
+                        None    => test.fail("the chain carries one header")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a routing header's own two fields, and the options it does not carry")
+    let routing = ipv6_with(PktProtoIpv6Route, bytes.from_byte_list([6, 0, 2, 1, 0, 0, 0, 0]))
+    match pktipv6.parse(routing, pktspan.whole(routing))
+        Ok(h)  =>
+            match pktipv6.extensions(routing, h)
+                Ok(xs) =>
+                    match list.first(xs)
+                        Some(e) =>
+                            match pktipv6.routing_type(routing, e)
+                                Ok(v)  => test.assert_eq(v, 2)
+                                Err(x) => test.fail(x.message())
+                            match pktipv6.routing_segments_left(routing, e)
+                                Ok(v)  => test.assert_eq(v, 1)
+                                Err(x) => test.fail(x.message())
+                            test.assert_eq(refused(pktipv6.ext_options(routing, e)),
+                                           PktNoSuchLayer("ipv6-options", "ipv6-route"))
+                        None    => test.fail("the chain carries one header")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a hop-by-hop header's options, Pad1 and a two-byte one")
+    let hbh = ipv6_with(PktProtoIpv6HopByHop, bytes.from_byte_list([6, 0, 0, 5, 2, 0xAA, 0xBB, 0]))
+    match pktipv6.parse(hbh, pktspan.whole(hbh))
+        Ok(h)  =>
+            match pktipv6.extensions(hbh, h)
+                Ok(xs) =>
+                    match list.first(xs)
+                        Some(e) =>
+                            match pktipv6.ext_options(hbh, e)
+                                Ok(os) =>
+                                    test.assert_eq(list.len(os), 3)
+                                    match list.first(os)
+                                        Some(o) =>
+                                            match pktipv6.ipv6_option_type(hbh, o)
+                                                Ok(t)  => test.assert_eq(t, 0)
+                                                Err(x) => test.fail(x.message())
+                                            match pktipv6.ipv6_option_length(hbh, o)
+                                                Ok(n)  => test.assert_eq(n, 1)
+                                                Err(x) => test.fail(x.message())
+                                            match pktipv6.ipv6_option_data_span(hbh, o)
+                                                Ok(s)  => test.assert_eq(s.len, 0)
+                                                Err(x) => test.fail(x.message())
+                                        None    => test.fail("Pad1 is one of the three options")
+                                Err(x) => test.fail(x.message())
+                        None    => test.fail("the chain carries one header")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("a hop-by-hop option that has no room for its length, and one that runs past the header")
+    let no_length = ipv6_with(PktProtoIpv6HopByHop, bytes.from_byte_list([6, 0, 0, 0, 0, 0, 0, 5]))
+    match pktipv6.parse(no_length, pktspan.whole(no_length))
+        Ok(h)  =>
+            match pktipv6.extensions(no_length, h)
+                Ok(xs) =>
+                    match list.first(xs)
+                        Some(e) =>
+                            test.assert_eq(refused(pktipv6.ext_options(no_length, e)),
+                                           PktBadOption(5, "the type byte is not followed by a length"))
+                        None    => test.fail("the chain carries one header")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    let over = ipv6_with(PktProtoIpv6HopByHop, bytes.from_byte_list([6, 0, 0, 0, 5, 9, 0, 0]))
+    match pktipv6.parse(over, pktspan.whole(over))
+        Ok(h)  =>
+            match pktipv6.extensions(over, h)
+                Ok(xs) =>
+                    match list.first(xs)
+                        Some(e) =>
+                            test.assert_eq(refused(pktipv6.ext_options(over, e)),
+                                           PktBadOption(5, "the option runs past the header"))
+                        None    => test.fail("the chain carries one header")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("an option span shorter than its own length byte says, which no walk produces")
+    let one_option = bytes.from_byte_list([5, 2, 0, 0])
+    let narrow = PktIpv6Option { span: pktspan.span(0, 3) }
+    test.assert_eq(refused(pktipv6.ipv6_option_data_span(one_option, narrow)),
+                   PktBadOption(5, "the option runs past the header"))
+
+    test.case("and two IPv4 option spans no walk produces either")
+    let byte_one = bytes.from_byte_list([7, 0, 0, 0])
+    let stub_option = PktIpv4Option { span: pktspan.span(0, 1) }
+    test.assert_eq(refused(pktipv4.option_data_span(byte_one, stub_option)),
+                   PktBadOption(7, "the option carries no length byte"))
+    let short = PktIpv4Option { span: pktspan.span(0, 3) }
+    test.assert_eq(refused(pktipv4.option_data_span(bytes.from_byte_list([7, 5, 0, 0]), short)),
+                   PktBadOption(7, "the length byte does not measure the option"))
+
+    test.case("a chain longer than the walk allows ends it with a reason")
+    let long = ipv6_with(PktProtoIpv6HopByHop, bytes.zeros(72))
+    match pktipv6.parse(long, pktspan.whole(long))
+        Ok(h)  => test.assert_eq(refused(pktipv6.extensions(long, h)), PktExtChainTooLong(8, 8))
+        Err(e) => test.fail(e.message())
+
+    test.case("a chain with one byte left, and one whose header claims more than it has")
+    let one_byte = ipv6_with(PktProtoIpv6HopByHop, bytes.zeros(1))
+    match pktipv6.parse(one_byte, pktspan.whole(one_byte))
+        Ok(h)  => test.assert_eq(refused(pktipv6.extensions(one_byte, h)), PktTruncated("ipv6-ext", 2, 1))
+        Err(e) => test.fail(e.message())
+
+    let too_long = ipv6_with(PktProtoIpv6HopByHop, bytes.from_byte_list([6, 3, 0, 0, 0, 0, 0, 0]))
+    match pktipv6.parse(too_long, pktspan.whole(too_long))
+        Ok(h)  => test.assert_eq(refused(pktipv6.extensions(too_long, h)), PktTruncated("ipv6-ext", 32, 8))
+        Err(e) => test.fail(e.message())
+
+    test.case("an encapsulating security payload's contents are ciphertext, so the chain stops there")
+    let esp = ipv6_with(PktProtoEsp, bytes.zeros(4))
+    match pktipv6.parse(esp, pktspan.whole(esp))
+        Ok(h)  =>
+            match pktipv6.upper_layer(esp, h)
+                Ok(p)  => test.assert_eq(pktproto.protocol_number(p), 50)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(refused(pktipv6.upper_layer_span(esp, h)),
+                           PktNoSuchLayer("ipv6-upper-layer", "esp"))
+        Err(e) => test.fail(e.message())
+
+    test.case("nothing follows at all, and there is no pseudo-header to compute over")
+    let nothing = ipv6_with(PktProtoIpv6NoNext, bytes.zeros(4))
+    match pktipv6.parse(nothing, pktspan.whole(nothing))
+        Ok(h)  =>
+            test.assert_eq(refused(pktipv6.upper_layer_span(nothing, h)),
+                           PktNoSuchLayer("ipv6-upper-layer", "ipv6-nonxt"))
+            test.assert_eq(refused(pktipv6.pseudo(nothing, h)),
+                           PktNoSuchLayer("pseudo-header", "ipv6-nonxt"))
+        Err(e) => test.fail(e.message())
+
+    test.case("and the pseudo-header of a datagram whose upper layer is UDP")
+    let udp = ipv6_with(PktProtoUdp, bytes.zeros(8))
+    match pktipv6.parse(udp, pktspan.whole(udp))
+        Ok(h)  =>
+            match pktipv6.pseudo(udp, h)
+                Ok(p)  => test.assert_eq(pktsum.pseudo_length(p), 8)
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+    test.case("the builder's four refusals and the bytes it writes")
+    let src = ip.ipv6_zero()
+    let dst = ip.ipv6_zero()
+    test.assert_eq(refused(pktipv6.build(256, 0, PktProtoTcp, 64, src, dst, bytes.zeros(0))),
+                   PktFieldOutOfRange("traffic_class", 256, 255))
+    test.assert_eq(refused(pktipv6.build(0, 1048576, PktProtoTcp, 64, src, dst, bytes.zeros(0))),
+                   PktFieldOutOfRange("flow_label", 1048576, 1048575))
+    test.assert_eq(refused(pktipv6.build(0, 0, PktProtoTcp, 256, src, dst, bytes.zeros(0))),
+                   PktFieldOutOfRange("hop_limit", 256, 255))
+    test.assert_eq(refused(pktipv6.build(0, 0, PktProtoTcp, 64, src, dst, bytes.zeros(65536))),
+                   PktBadLength("payload_length", 65536))
+
+    match pktipv6.build(0x2E, 0x12345, PktProtoUdp, 64, src, dst, bytes.zeros(4))
+        Ok(d)  =>
+            test.assert_eq(bytes.len(d), 44)
+            match pktipv6.parse(d, pktspan.whole(d))
+                Ok(h)  =>
+                    match pktipv6.traffic_class(d, h)
+                        Ok(v)  => test.assert_eq(v, 0x2E)
+                        Err(e) => test.fail(e.message())
+                    match pktipv6.flow_label(d, h)
+                        Ok(v)  => test.assert_eq(v, 0x12345)
+                        Err(e) => test.fail(e.message())
+                    match pktipv6.next_header(d, h)
+                        Ok(p)  => test.assert_eq(pktproto.protocol_number(p), 17)
+                        Err(e) => test.fail(e.message())
+                    match pktipv6.hop_limit(d, h)
+                        Ok(v)  => test.assert_eq(v, 64)
+                        Err(e) => test.fail(e.message())
+                    match pktipv6.payload_length(d, h)
+                        Ok(v)  => test.assert_eq(v, 4)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_tcp_option_walk_and_the_reader_for_every_kind() [io]
+    test.case("the four refusals a header read answers for")
+    test.assert_eq(refused(pkttcp.parse(bytes.zeros(4), pktspan.span(0, 20))), PktSpanOutOfRange(0, 20, 4))
+    let nineteen = bytes.zeros(19)
+    test.assert_eq(refused(pkttcp.parse(nineteen, pktspan.whole(nineteen))), PktTruncated("tcp", 20, 19))
+    let small_offset = bytes.set_u8(bytes.zeros(20), 12, 0x40)
+    test.assert_eq(refused(pkttcp.parse(small_offset, pktspan.whole(small_offset))),
+        PktBadLength("data_offset", 4))
+    // Twelve words is a forty-eight byte header, which an unpadded
+    // twenty-byte segment cannot hold.
+    let long_offset = bytes.set_u8(bytes.zeros(20), 12, 0xC0)
+    test.assert_eq(refused(pkttcp.parse(long_offset, pktspan.whole(long_offset))),
+        PktTruncated("tcp", 48, 20))
+
+    test.case("the option names, including the kind this package does not read")
+    test.assert(pkttcp.tcp_option_name(0) == "eol")
+    test.assert(pkttcp.tcp_option_name(1) == "nop")
+    test.assert(pkttcp.tcp_option_name(2) == "mss")
+    test.assert(pkttcp.tcp_option_name(3) == "wscale")
+    test.assert(pkttcp.tcp_option_name(4) == "sack-permitted")
+    test.assert(pkttcp.tcp_option_name(5) == "sack")
+    test.assert(pkttcp.tcp_option_name(8) == "timestamps")
+    test.assert(pkttcp.tcp_option_name(30) == "30")
+
+    test.case("which kinds this package interprets and which it only carries")
+    test.assert(pkttcp.is_known_option(0))
+    test.assert(pkttcp.is_known_option(1))
+    test.assert(pkttcp.is_known_option(2))
+    test.assert(pkttcp.is_known_option(3))
+    test.assert(pkttcp.is_known_option(4))
+    test.assert(pkttcp.is_known_option(5))
+    test.assert(pkttcp.is_known_option(8))
+    test.assert(not pkttcp.is_known_option(30))
+
+    test.case("every control bit, in the order tcpdump prints them")
+    test.assert(pkttcp.flag_names(0xFF) == "FIN,SYN,RST,PSH,ACK,URG,ECE,CWR")
+    test.assert(pkttcp.flag_names(0x00) == "")
+
+    test.case("a no-operation byte is one option, one byte long, with no data")
+    let nops = tcp_with_options(bytes.from_byte_list([1, 1, 1, 1]))
+    let os = walked(nops)
+    test.assert_eq(list.len(os), 4)
+    match list.first(os)
+        Some(o) =>
+            match pkttcp.tcp_option_kind(nops, o)
+                Ok(k)  => test.assert_eq(k, 1)
+                Err(e) => test.fail(e.message())
+            match pkttcp.tcp_option_length(nops, o)
+                Ok(n)  => test.assert_eq(n, 1)
+                Err(e) => test.fail(e.message())
+            match pkttcp.tcp_option_data_span(nops, o)
+                Ok(s)  => test.assert_eq(s.len, 0)
+                Err(e) => test.fail(e.message())
+            test.assert_eq(refused(pkttcp.window_scale(nops, o)), PktNoSuchLayer("wscale", "nop"))
+            test.assert_eq(refused(pkttcp.sack_blocks(nops, o)), PktNoSuchLayer("sack", "nop"))
+            test.assert_eq(refused(pkttcp.maximum_segment_size(nops, o)), PktNoSuchLayer("mss", "nop"))
+        None    => test.fail("the walk answers the bytes that are there")
+
+    test.case("end of option list ends the walk before the bytes after it are read")
+    let eool = tcp_with_options(bytes.from_byte_list([0, 1, 1, 1]))
+    test.assert_eq(list.len(walked(eool)), 0)
+
+    test.case("an option whose length byte contradicts the bytes around it")
+    let short_mss = tcp_with_options(bytes.from_byte_list([2, 3, 0, 0]))
+    match list.first(walked(short_mss))
+        Some(o) => test.assert_eq(refused(pkttcp.maximum_segment_size(short_mss, o)), PktBadLength("mss", 3))
+        None    => test.fail("a length of three is still an option")
+
+    test.case("and a walk that cannot advance, two ways")
+    let no_length = tcp_with_options(bytes.from_byte_list([1, 1, 1, 30]))
+    match pkttcp.parse(no_length, pktspan.whole(no_length))
+        Ok(t)  => test.assert_eq(refused(pkttcp.options(no_length, t)),
+                                 PktBadOption(30, "the kind byte is not followed by a length"))
+        Err(e) => test.fail(e.message())
+
+    let over = tcp_with_options(bytes.from_byte_list([1, 30, 5, 0]))
+    match pkttcp.parse(over, pktspan.whole(over))
+        Ok(t)  => test.assert_eq(refused(pkttcp.options(over, t)),
+                                 PktBadOption(30, "the option runs past the header"))
+        Err(e) => test.fail(e.message())
+
+    test.case("a window scale, which is three bytes")
+    let wscale = tcp_with_options(bytes.from_byte_list([3, 3, 7, 0]))
+    match list.first(walked(wscale))
+        Some(o) =>
+            match pkttcp.window_scale(wscale, o)
+                Ok(v)  => test.assert_eq(v, 7)
+                Err(e) => test.fail(e.message())
+        None    => test.fail("a window scale is one option")
+
+    test.case("SACK-permitted, which is a flag with no value")
+    let permitted = tcp_with_options(bytes.from_byte_list([4, 2, 0, 0]))
+    match list.first(walked(permitted))
+        Some(o) =>
+            match pkttcp.sack_permitted(permitted, o)
+                Ok(v)  => test.assert(v)
+                Err(e) => test.fail(e.message())
+        None    => test.fail("a SACK-permitted option is four bytes")
+
+    test.case("one SACK block, which is a half-open range of sequence numbers")
+    let sack = tcp_with_options(bytes.from_byte_list([5, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0]))
+    match list.first(walked(sack))
+        Some(o) =>
+            match pkttcp.sack_blocks(sack, o)
+                Ok(blocks) =>
+                    test.assert_eq(list.len(blocks), 1)
+                    match list.first(blocks)
+                        Some(b) =>
+                            test.assert_eq(b.left, 1)
+                            test.assert_eq(b.right, 2)
+                        None    => test.fail("a ten-byte SACK option carries one block")
+                Err(e)     => test.fail(e.message())
+        None    => test.fail("a SACK option is ten bytes")
+
+    test.case("and a SACK length that carries no whole block")
+    let short_sack = tcp_with_options(bytes.from_byte_list([5, 4, 0, 0]))
+    match list.first(walked(short_sack))
+        Some(o) => test.assert_eq(refused(pkttcp.sack_blocks(short_sack, o)), PktBadLength("sack", 4))
+        None    => test.fail("a four-byte option is still an option")
+
+    test.case("a timestamps option, which carries two thirty-two-bit values")
+    let stamps = tcp_with_options(bytes.from_byte_list([8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0]))
+    match list.first(walked(stamps))
+        Some(o) =>
+            match pkttcp.timestamp_value(stamps, o)
+                Ok(v)  => test.assert_eq(v, 1)
+                Err(e) => test.fail(e.message())
+            match pkttcp.timestamp_echo(stamps, o)
+                Ok(v)  => test.assert_eq(v, 2)
+                Err(e) => test.fail(e.message())
+        None    => test.fail("a timestamps option is twelve bytes")
+
+    test.case("an option span shorter than its own length byte, which no walk produces")
+    let one_option = bytes.from_byte_list([2, 4, 0, 0])
+    let narrow = PktTcpOption { span: pktspan.span(0, 3) }
+    test.assert_eq(refused(pkttcp.tcp_option_data_span(one_option, narrow)),
+                   PktBadOption(2, "the option runs past the header"))
+
+    test.case("and one whose length byte is below two, which the walk refuses first")
+    let loop_option = PktTcpOption { span: pktspan.span(0, 4) }
+    test.assert_eq(refused(pkttcp.tcp_option_data_span(bytes.from_byte_list([8, 1, 0, 0]), loop_option)),
+                   PktBadOption(8, "a length below two cannot advance a walk"))
+
+@test
+fn test_the_tcp_builder_and_its_checksum_and_length_rules() [io]
+    let p = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoTcp, 24)
+
+    test.case("a segment built, verified, and read for what a sequence number advances by")
+    match pkttcp.build(1234, 80, 1000, 0, 0x18, 65535, bytes.zeros(0),
+                       bytes.from_byte_list([0xDE, 0xAD, 0xBE, 0xEF]), p)
+        Ok(seg) =>
+            test.assert_eq(bytes.len(seg), 24)
+            match pkttcp.parse(seg, pktspan.whole(seg))
+                Ok(t)  =>
+                    match pkttcp.segment_length(seg, t)
+                        Ok(n)  => test.assert_eq(n, 4)
+                        Err(e) => test.fail(e.message())
+                    match pkttcp.verify_checksum(seg, t, p)
+                        Ok(PktChecksumValid) => test.assert(true)
+                        Ok(_)                => test.fail("the builder writes the checksum it computed")
+                        Err(e)               => test.fail(e.message())
+                    test.case("and a pseudo-header that covers more than the buffer holds is unverifiable")
+                    let far = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoTcp, 96)
+                    match pkttcp.verify_checksum(seg, t, far)
+                        Ok(PktChecksumUnverifiable(_)) => test.assert(true)
+                        Ok(_)                          => test.fail("a ninety-six-byte span is not in a twenty-four-byte segment")
+                        Err(e)                         => test.fail(e.message())
+                    test.case("and one shorter than the header sums what it covers rather than refusing")
+                    let stub = pktsum.pseudo_ipv4(ip.ipv4(10, 0, 0, 1), ip.ipv4(10, 0, 0, 2), PktProtoTcp, 4)
+                    match pkttcp.verify_checksum(seg, t, stub)
+                        Ok(PktChecksumValid) => test.fail("four covered bytes are not the segment's checksum")
+                        Ok(_)                => test.assert(true)
+                        Err(e)               => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("a FIN occupies one byte of sequence space on an empty segment")
+    match pkttcp.build(1234, 80, 1000, 0, 0x11, 65535, bytes.zeros(0), bytes.zeros(0), p)
+        Ok(seg) =>
+            match pkttcp.parse(seg, pktspan.whole(seg))
+                Ok(t)  =>
+                    match pkttcp.segment_length(seg, t)
+                        Ok(n)  => test.assert_eq(n, 1)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)  => test.fail(e.message())
+
+    test.case("the builder's own refusals")
+    test.assert_eq(refused(pkttcp.build(65536, 80, 0, 0, 0, 0, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("source_port", 65536, 65535))
+    test.assert_eq(refused(pkttcp.build(1234, 65536, 0, 0, 0, 0, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("destination_port", 65536, 65535))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0x100000000, 0, 0, 0, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("sequence", 4294967296, 4294967295))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0, 0x100000000, 0, 0, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("acknowledgement", 4294967296, 4294967295))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0, 0, 256, 0, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("flags", 256, 255))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0, 0, 0, 65536, bytes.zeros(0), bytes.zeros(0), p)),
+                   PktFieldOutOfRange("window", 65536, 65535))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0, 0, 0, 0, bytes.zeros(44), bytes.zeros(0), p)),
+                   PktBadLength("options", 44))
+    test.assert_eq(refused(pkttcp.build(1, 2, 0, 0, 0, 0, bytes.zeros(5), bytes.zeros(0), p)),
+                   PktBadLength("options", 5))

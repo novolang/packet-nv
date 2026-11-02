@@ -1,9 +1,9 @@
 // pkterror_tests.nv — the division that matters when the bytes came
 // from a capture.
 //
-// RED ON PURPOSE.  What is asserted is that truncation, malformation
-// and a caller's own mistake are three groups with three responses,
-// and that a metric label carries nothing a packet chose.
+// What is asserted is that truncation, malformation and a caller's own
+// mistake are three groups with three responses, and that a metric
+// label carries nothing a packet chose.
 
 use std.test
 use pkterror

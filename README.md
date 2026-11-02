@@ -17,12 +17,6 @@ A header is read as a **span** — an offset and a length into a buffer
 the caller already holds — so walking a capture file allocates nothing
 per packet.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What a packet is
 
 A packet on an Ethernet network is a series of headers, each naming
@@ -97,10 +91,10 @@ fn main() [io]
                                 Ok(p)  => println("to port ${p}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: packet-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites in
+`tests/` are the specification this implementation satisfies: each one
+asserts the offsets, the length fields and the refusals of the headers
+it names.
 
 ## What the package contains
 
@@ -324,17 +318,18 @@ they answer the zero address. `pktipv4.source_span`,
 ## Tests
 
 ```bash
-novo test tests/pktspan_tests.nv    # the span rules every module rests on
-novo test tests/pkterror_tests.nv   # truncated, malformed, and the caller's own fault
-novo test tests/pktether_tests.nv   # the ethertype boundary and the tag chain
-novo test tests/pktarp_tests.nv     # computed offsets, probes and announcements
-novo test tests/pktipv4_tests.nv    # the three lengths, fragments, and the option walk
-novo test tests/pktipv6_tests.nv    # the extension chain and its three length rules
-novo test tests/pkttcp_tests.nv     # segment length, the window, and the options
-novo test tests/pktudp_tests.nv     # the length field and the optional checksum
-novo test tests/pktsum_tests.nv     # four verdicts and the two pseudo-headers
-novo test tests/pkticmp_tests.nv    # two registries and one header shape
-novo test tests/pktcover_tests.nv   # every public function is reached
+novo test tests/packet_edge_tests.nv  # the refusals, the builders and every name table
+novo test tests/pktspan_tests.nv      # the span rules every module rests on
+novo test tests/pkterror_tests.nv     # truncated, malformed, and the caller's own fault
+novo test tests/pktether_tests.nv     # the ethertype boundary and the tag chain
+novo test tests/pktarp_tests.nv       # computed offsets, probes and announcements
+novo test tests/pktipv4_tests.nv      # the three lengths, fragments, and the option walk
+novo test tests/pktipv6_tests.nv      # the extension chain and its three length rules
+novo test tests/pkttcp_tests.nv       # segment length, the window, and the options
+novo test tests/pktudp_tests.nv       # the length field and the optional checksum
+novo test tests/pktsum_tests.nv       # four verdicts and the two pseudo-headers
+novo test tests/pkticmp_tests.nv      # two registries and one header shape
+novo test tests/pktcover_tests.nv     # every public function is reached
 ```
 
 The normative sources are RFC 791 for IPv4 and its options, RFC 8200 for
@@ -357,59 +352,10 @@ checksum over IPv4 is `PktChecksumAbsent` and over IPv6 is not, and that
 an ARP packet naming a protocol other than IPv4 is refused rather than
 read four bytes at a time.
 
-The tests compile today and fail at run, each on the
-`not implemented: packet-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every public struct and enum | the types are declared |
-| `pktspan.span`, `.whole`, `.end`, `.fits`, `.is_empty`, `.same` | no |
-| `pktspan.sub`, `.after`, `.narrowed` | no |
-| `pktspan.u8_at`, `.u16_be_at`, `.u32_be_at`, `.bytes_of` | no |
-| `pkterror.is_truncation`, `.is_malformed`, `.is_caller_fault`, `.code`, `PktError.message` | no |
-| `pktproto.protocol_of`, `.protocol_number`, `.protocol_name`, `.is_extension_header`, `.needs_pseudo_header` | no |
-| `pktsum.pseudo_ipv4`, `.pseudo_ipv6`, `.pseudo_bytes`, `.pseudo_length` | no |
-| `pktsum.ones_complement_sum`, `.ones_complement_fold`, `.checksum_of`, `.checksum_with_pseudo` | no |
-| `pktsum.compare`, `.compare_udp_ipv4`, `.unverifiable`, `.is_valid`, `.checksum_reason`, `.checksum_code` | no |
-| `pktsum.udp_transmit_value`, `.zero_means_absent`, `.incremental_update` | no |
-| `pktether.parse`, `.destination_span`, `.source_span`, `.payload`, `.tag_count` | no |
-| `pktether.length_or_type`, `.is_ethertype`, `.ethertype`, `.ethertype_name` | no |
-| `pktether.is_multicast`, `.is_broadcast`, `.address_text` | no |
-| `pktether.vlan`, `.vlan_tpid`, `.vlan_id`, `.vlan_priority`, `.vlan_drop_eligible`, `.vlan_tag_of`, `.vlan_tag` | no |
-| `pktether.build`, `.build_tagged` | no |
-| `pktarp.parse`, `.hardware_type`, `.protocol_type`, `.hardware_length`, `.protocol_length` | no |
-| `pktarp.operation`, `.operation_code`, `.operation_name` | no |
-| `pktarp.sender_hardware_span`, `.sender_protocol_span`, `.target_hardware_span`, `.target_protocol_span` | no |
-| `pktarp.sender_ipv4_span`, `.target_ipv4_span`, `.sender_ipv4`, `.target_ipv4` | no |
-| `pktarp.is_gratuitous`, `.is_probe`, `.build` | no |
-| `pktipv4.parse`, `.parse_offloaded`, `.parse_verified` | no |
-| `pktipv4.version`, `.header_length`, `.dscp`, `.ecn`, `.total_length`, `.identification`, `.ttl`, `.protocol`, `.checksum` | no |
-| `pktipv4.dont_fragment`, `.more_fragments`, `.fragment_offset`, `.is_fragment`, `.has_transport_header` | no |
-| `pktipv4.source`, `.destination`, `.source_span`, `.destination_span`, `.payload` | no |
-| `pktipv4.options`, `.option_kind`, `.option_number`, `.option_class`, `.option_is_copied`, `.option_length`, `.option_data_span`, `.option_name` | no |
-| `pktipv4.verify_checksum`, `.set_checksum`, `.pseudo`, `.pad_options`, `.build` | no |
-| `pktipv6.parse`, `.parse_offloaded`, `.version`, `.traffic_class`, `.dscp`, `.ecn`, `.flow_label` | no |
-| `pktipv6.payload_length`, `.next_header`, `.hop_limit`, `.source`, `.destination`, `.source_span`, `.destination_span`, `.payload` | no |
-| `pktipv6.extension_limit`, `.extensions`, `.upper_layer`, `.upper_layer_span` | no |
-| `pktipv6.ext_kind`, `.ext_next_header`, `.ext_length`, `.ext_data_span`, `.ext_options` | no |
-| `pktipv6.ipv6_option_type`, `.ipv6_option_action`, `.ipv6_option_length`, `.ipv6_option_data_span` | no |
-| `pktipv6.fragment_offset`, `.fragment_more`, `.fragment_identification`, `.routing_type`, `.routing_segments_left` | no |
-| `pktipv6.pseudo`, `.build` | no |
-| `pkticmp.parse`, `.icmp_type`, `.icmp_code`, `.icmp_checksum`, `.icmp_rest`, `.icmp_identifier`, `.icmp_sequence` | no |
-| `pkticmp.icmp_payload_span`, `.icmp_is_error`, `.icmp_type_name`, `.icmp_embedded_span`, `.verify_checksum`, `.build` | no |
-| `pkticmp.parse_v6`, `.icmpv6_type`, `.icmpv6_code`, `.icmpv6_checksum`, `.icmpv6_rest`, `.icmpv6_payload_span` | no |
-| `pkticmp.icmpv6_is_error`, `.icmpv6_type_name`, `.icmpv6_embedded_span`, `.verify_checksum_v6`, `.build_v6` | no |
-| `pkttcp.parse`, `.source_port`, `.destination_port`, `.sequence`, `.acknowledgement`, `.data_offset` | no |
-| `pkttcp.flags`, `.has`, `.flag_names`, `.window`, `.scaled_window`, `.checksum`, `.urgent_pointer`, `.payload`, `.segment_length` | no |
-| `pkttcp.options`, `.tcp_option_kind`, `.tcp_option_length`, `.tcp_option_data_span`, `.tcp_option_name`, `.is_known_option` | no |
-| `pkttcp.maximum_segment_size`, `.window_scale`, `.sack_permitted`, `.sack_blocks`, `.timestamp_value`, `.timestamp_echo` | no |
-| `pkttcp.verify_checksum`, `.pad_options`, `.build` | no |
-| `pktudp.parse`, `.source_port`, `.destination_port`, `.length`, `.checksum`, `.payload` | no |
-| `pktudp.verify_checksum`, `.build`, `.build_ipv4_without_checksum` | no |
+Every suite runs green over the eleven modules. `pktsum` folds to RFC
+1071's answer without exception, including the carry that lands on
+`0x10000`; the correction that made it so is recorded under `### Known`
+in `CHANGELOG.md`.
 
 ## Licence
 

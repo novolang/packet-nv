@@ -1,9 +1,9 @@
 // pkticmp_tests.nv — two protocols with one header shape and two
 // registries.
 //
-// RED ON PURPOSE.  What is asserted is that ICMPv6 decides "error" with
-// one bit and ICMP for IPv4 with a list, that the rest field is
-// answered raw, and that only ICMPv6 takes a pseudo-header.
+// What is asserted is that ICMPv6 decides "error" with one bit and
+// ICMP for IPv4 with a list, that the rest field is answered raw, and
+// that only ICMPv6 takes a pseudo-header.
 
 use std.test
 use std.bytes

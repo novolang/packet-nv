@@ -1,9 +1,9 @@
 // pktarp_tests.nv — a header with no fixed layout.
 //
-// RED ON PURPOSE.  What is asserted is that the address offsets are
-// computed from the two length bytes, that an address accessor refuses
-// a packet that is not Ethernet over IPv4, and that a probe and an
-// announcement are told apart.
+// What is asserted is that the address offsets are computed from the
+// two length bytes, that an address accessor refuses a packet that is
+// not Ethernet over IPv4, and that a probe and an announcement are
+// told apart.
 
 use std.test
 use std.bytes

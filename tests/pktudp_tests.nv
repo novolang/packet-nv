@@ -1,8 +1,7 @@
 // pktudp_tests.nv — eight bytes and two rules.
 //
-// RED ON PURPOSE.  What is asserted is that the length field counts the
-// header too, and that the unchecksummed builder is named for what it
-// is.
+// What is asserted is that the length field counts the header too, and
+// that the unchecksummed builder is named for what it is.
 
 use std.test
 use std.bytes

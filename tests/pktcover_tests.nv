@@ -1,8 +1,5 @@
 // pktcover_tests.nv — the rest of the public surface, one case each.
 //
-// RED ON PURPOSE, like every suite here: each assertion reaches `not
-// implemented: packet-nv.<module>.<fn>`.
-//
 // The suites beside this one assert the DESIGN — the span, the option
 // walks, the extension chain, the checksum verdict.  This one exists so
 // that no public function ships without a written expectation of what
@@ -51,7 +48,7 @@ fn options_syn() -> Bytes
          0x04, 0x02,
          0x08, 0x0A, 0x00, 0x00, 0x30, 0x39, 0x00, 0x00, 0x13, 0x88,
          0x05, 0x0A, 0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x07, 0xD0,
-         0x00, 0x00])
+         0x00, 0x00, 0x00])
 
 @test
 fn test_one_numbering_serves_both_ip_versions() [io]
