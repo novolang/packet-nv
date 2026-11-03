@@ -22,7 +22,7 @@ category    = "networking"
 tags        = ["packet", "ethernet", "arp", "ipv4", "ipv6", "icmp", "tcp", "udp", "checksum", "vlan", "pcap", "networking"]
 repository  = "https://github.com/novolang/packet-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

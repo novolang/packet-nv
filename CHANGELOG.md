@@ -76,6 +76,12 @@ doc-example runs are clean.
   for each, and the README has `Address accessors are total` and
   `What is not included` for the two groups.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.4 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
+
 ## 0.0.3 — 2026-09-25
 
 The package builds with novo 0.11.  Every body is still `todo()`.
