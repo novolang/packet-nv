@@ -281,9 +281,7 @@ pub fn u16_be_at(buf: Bytes, s: PktSpan, off: Int) -> Result<Int, PktError>
     if off < 0 or off + 2 > s.len
         return Err(PktSpanOutOfRange(s.off + off, 2, bytes.len(buf)))
     let i = s.off + off
-    let hi = byte_at_or_zero(buf, i)
-    let lo = byte_at_or_zero(buf, i + 1)
-    Ok(hi * 256 + lo)
+    Ok(bytes.u16_be_at(buf, i) ?? 0)
 
 // The big-endian thirty-two-bit value at `off` bytes into the span.
 //
@@ -306,9 +304,7 @@ pub fn u32_be_at(buf: Bytes, s: PktSpan, off: Int) -> Result<Int, PktError>
     if off < 0 or off + 4 > s.len
         return Err(PktSpanOutOfRange(s.off + off, 4, bytes.len(buf)))
     let i = s.off + off
-    let hi = byte_at_or_zero(buf, i) * 256 + byte_at_or_zero(buf, i + 1)
-    let lo = byte_at_or_zero(buf, i + 2) * 256 + byte_at_or_zero(buf, i + 3)
-    Ok(hi * 65536 + lo)
+    Ok(bytes.u32_be_at(buf, i) ?? 0)
 
 // THE ONE FUNCTION IN THIS PACKAGE THAT COPIES.  The span's bytes as a
 // new `Bytes`.

@@ -5,6 +5,12 @@ All notable changes to packet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `pktspan.u16_be_at` and `pktspan.u32_be_at` read their field with `bytes.u16_be_at` and `bytes.u32_be_at` in place of a sum of single bytes. No signature or answer changes. The `novo` floor is `>= 0.26.3`.
+
 ## 0.1.0 — 2026-10-11
 
 The implementation, published over the interface release.  Every
