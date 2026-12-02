@@ -56,22 +56,17 @@ fn opens_vlan_tag(value: Int) -> Bool
 
 // The two lowercase hexadecimal digits of one byte.
 fn hex_byte(v: Int) -> Str
-    let digits = "0123456789abcdef"
-    let hi = v / 16 % 16
-    let lo = v % 16
-    str.slice(digits, hi, hi + 1) + str.slice(digits, lo, lo + 1)
+    str.from_byte(ascii.hex_digit(v >> 4, false)) + str.from_byte(ascii.hex_digit(v, false))
 
 // A number in lowercase hexadecimal with no prefix.  A display that
 // met a value the name tables have no entry for still shows its bytes.
 fn hex_text(value: Int) -> Str
     if value == 0
         return "0"
-    let digits = "0123456789abcdef"
     var out = ""
     var v = value
     while v > 0
-        let d = v % 16
-        out = str.slice(digits, d, d + 1) + out
+        out = str.from_byte(ascii.hex_digit(v, false)) + out
         v = v / 16
     out
 

@@ -5,6 +5,13 @@ All notable changes to packet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- `pktether.hex_byte` and `pktether.hex_text` write their digits with `ascii.hex_digit` in place of slices of a digit string, 7 lines removed, 2 added.  The text of a byte and of an unrecognised value is the same.  No signature or answer changed.
+- The `novo` floor is `>= 0.26.10`.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed
